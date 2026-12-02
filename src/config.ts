@@ -1,3 +1,5 @@
+import type { ChunkStrategy } from "./chunking.ts";
+
 export interface Config {
   host: string;
   port: number;
@@ -10,6 +12,10 @@ export interface Config {
   chunkSize: number;
   chunkOverlap: number;
   dataFile: string;
+  chunkStrategy: ChunkStrategy;
+  vectorSignal: "dense" | "sparse";
+  rerank: boolean;
+  rerankWeight: number;
 }
 
 export function loadConfig(env: Record<string, string | undefined> = process.env): Config {
@@ -18,6 +24,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     return Number.isFinite(n) ? n : d;
   };
   const key = env.OPENAI_API_KEY;
+  const strategy = env.CHUNK_STRATEGY;
   return {
     host: env.HOST ?? "127.0.0.1",
     port: num(env.PORT, 5175),
@@ -30,5 +37,9 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     chunkSize: num(env.CHUNK_SIZE, 900),
     chunkOverlap: num(env.CHUNK_OVERLAP, 150),
     dataFile: env.DATA_FILE ?? "data/index.json",
+    chunkStrategy: strategy === "fixed" || strategy === "sentence" ? strategy : "heading",
+    vectorSignal: env.VECTOR_SIGNAL === "dense" ? "dense" : "sparse",
+    rerank: env.RERANK !== "0",
+    rerankWeight: Math.min(1, Math.max(0, num(env.RERANK_WEIGHT, 0.3))),
   };
 }

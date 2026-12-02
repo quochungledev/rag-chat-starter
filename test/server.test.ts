@@ -169,8 +169,12 @@ test("answer feedback updates traces and exposes the ablation benchmark", async 
     const overview = (await (await fetch(base + "/api/overview")).json()) as {
       ablation: Array<{ id: string; verbatim: { citationAt1: number } }>;
     };
-    assert.deepEqual(overview.ablation.map((row) => row.id), ["bm25", "vector", "hybrid"]);
-    assert.ok(overview.ablation[2].verbatim.citationAt1 > 0);
+    assert.deepEqual(
+      overview.ablation.map((row) => row.id),
+      ["bm25", "dense", "tfidf", "hybrid-hash", "hybrid", "hybrid-rerank"],
+    );
+    const hybrid = overview.ablation.find((row) => row.id === "hybrid")!;
+    assert.ok(hybrid.verbatim.citationAt1 > 0, "shipped profile should cite at rank 1 on verbatim cases");
   } finally {
     await new Promise<void>((resolve) => app.server.close(() => resolve()));
   }

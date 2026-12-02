@@ -1,7 +1,12 @@
-import { tokenize } from "./text.ts";
+import { foldPlural, tokenize } from "./text.ts";
 import type { Chunk, SearchHit } from "./types.ts";
 
-const SYNONYMS: Record<string, string[]> = {
+/**
+ * Broad related-term table: used for *recall* only (BM25 + sparse TF-IDF query
+ * expansion). It is allowed to be loose — "phone" pulling in "support" is a
+ * perfectly good way to find the support page.
+ */
+const EXPANSIONS: Record<string, string[]> = {
   cost: ["price", "pricing", "fee"],
   pricing: ["cost", "plan", "fee"],
   price: ["cost", "pricing", "fee"],
@@ -39,6 +44,40 @@ const SYNONYMS: Record<string, string[]> = {
   webhook: ["integration", "retry", "delivery"],
 };
 
+/**
+ * Strict paraphrase table: used for *coverage* and the evidence/abstention
+ * signal, where every entry must be a real substitute for the query term.
+ * "invite" → "seat" belongs here; "phone" → "support" does not, because a chunk
+ * about support tickets does not answer a question about phone support.
+ */
+const EQUIVALENTS: Record<string, string[]> = {
+  cost: ["price", "pricing"],
+  pricing: ["cost", "price"],
+  price: ["cost", "pricing"],
+  money: ["refund"],
+  back: ["refund"],
+  yearly: ["annual", "year"],
+  annual: ["yearly", "year"],
+  invite: ["seat", "member"],
+  member: ["seat"],
+  seats: ["seat", "member"],
+  password: ["sso", "saml"],
+  login: ["sso", "saml"],
+  sign: ["sso", "saml"],
+  down: ["status", "outage"],
+  offline: ["outage", "availability"],
+  human: ["support"],
+  country: ["region", "residency"],
+  europe: ["eu", "region"],
+  refund: ["refunded"],
+  cancel: ["cancellation"],
+  secure: ["security", "encryption"],
+  encrypt: ["encryption"],
+  limit: ["rate", "quota"],
+  uptime: ["sla", "availability"],
+  onboard: ["onboarding"],
+};
+
 export interface QuerySignals {
   tokens: string[];
   unique: string[];
@@ -49,9 +88,48 @@ export function querySignals(query: string): QuerySignals {
   const tokens = tokenize(query);
   const unique = Array.from(new Set(tokens));
   const expanded = Array.from(
-    new Set(unique.flatMap((token) => [token, ...(SYNONYMS[token] ?? [])])),
+    new Set(unique.flatMap((token) => [token, ...(EXPANSIONS[token] ?? [])])),
   );
   return { tokens, unique, expanded };
+}
+
+/**
+ * Group query terms that share a synonym so a paraphrase is not punished for
+ * avoiding document wording. "invite" and "member" collapse into one concept:
+ * a chunk that says "20 seats" covers it once — not zero times (the wording
+ * differs) and not twice (that would inflate coverage).
+ */
+export function conceptGroups(terms: string[]): string[][] {
+  const parent = new Map<string, string>();
+  for (const term of terms) parent.set(term, term);
+  const find = (term: string): string => {
+    let root = term;
+    while ((parent.get(root) ?? root) !== root) root = parent.get(root)!;
+    parent.set(term, root);
+    return root;
+  };
+  const union = (a: string, b: string): void => {
+    const rootA = find(a);
+    const rootB = find(b);
+    if (rootA !== rootB) parent.set(rootA, rootB);
+  };
+  const owner = new Map<string, string>();
+  for (const term of terms) {
+    for (const raw of EQUIVALENTS[term] ?? []) {
+      const member = foldPlural(raw.toLowerCase());
+      const holder = owner.get(member);
+      if (holder) union(holder, term);
+      else owner.set(member, term);
+    }
+  }
+  const groups = new Map<string, string[]>();
+  for (const term of terms) {
+    const root = find(term);
+    const list = groups.get(root) ?? [];
+    list.push(term);
+    groups.set(root, list);
+  }
+  return Array.from(groups.values());
 }
 
 interface Bm25Result {
@@ -163,6 +241,16 @@ export type HitGate = "lexical" | "adaptive" | "any";
 
 export const ADAPTIVE_VECTOR_FLOOR = 0.55;
 
+export interface RankOptions {
+  /**
+   * Pre-computed semantic scores aligned with `chunks`. Lets the caller swap the
+   * signal source (hashed bag-of-words, learned TF-IDF, hosted embeddings)
+   * without touching the fusion code — which is what makes the ablation honest:
+   * one fusion implementation, one set of weights, different signal backends.
+   */
+  vectorScores?: number[];
+}
+
 /**
  * Hybrid retrieval: BM25 + dense cosine + IDF-weighted evidence + heading match
  * + query coverage + adjacent-phrase boost.
@@ -183,16 +271,19 @@ export function hybridRank(
   k: number,
   weights: RankWeights = DEFAULT_WEIGHTS,
   gate: HitGate = "adaptive",
+  opts: RankOptions = {},
 ): SearchHit[] {
   if (chunks.length === 0) return [];
   const signals = querySignals(query);
   const lexical = bm25(chunks, signals);
-  const vectorScores = chunks.map((chunk) => {
-    let dot = 0;
-    const n = Math.min(queryVector.length, chunk.vector.length);
-    for (let i = 0; i < n; i++) dot += queryVector[i] * chunk.vector[i];
-    return dot;
-  });
+  const vectorScores =
+    opts.vectorScores ??
+    chunks.map((chunk) => {
+      let dot = 0;
+      const n = Math.min(queryVector.length, chunk.vector.length);
+      for (let i = 0; i < n; i++) dot += queryVector[i] * chunk.vector[i];
+      return dot;
+    });
   const vecNorm = normalize(vectorScores);
   const lexNorm = normalize(lexical.scores);
 
@@ -205,14 +296,31 @@ export function hybridRank(
     for (const set of sets) if (set.has(term)) df += 1;
     return Math.log(1 + (N + 1) / (df + 1));
   };
-  const totalIdf = signals.unique.reduce((sum, term) => sum + idf(term), 0) || 1;
+  const groups = conceptGroups(signals.unique).map((terms) => {
+    const members = new Set<string>();
+    for (const term of terms) {
+      members.add(term);
+      for (const raw of EQUIVALENTS[term] ?? []) members.add(foldPlural(raw.toLowerCase()));
+    }
+    return { terms, members, idf: terms.reduce((sum, term) => sum + idf(term), 0) };
+  });
+  const totalIdf = groups.reduce((sum, group) => sum + group.idf, 0) || 1;
 
   const ranked: SearchHit[] = chunks.map((chunk, index) => {
     const cov = coverage(chunk.text, signals.expanded);
     const phrase = phraseBoost(chunk.text, signals);
     const title = titleBoost(chunk, signals.expanded);
     const present = new Set(tokenize(chunk.text));
-    const evidence = signals.unique.reduce((sum, term) => sum + (present.has(term) ? idf(term) : 0), 0) / totalIdf;
+    let coveredIdf = 0;
+    for (const group of groups) {
+      for (const member of group.members) {
+        if (present.has(member)) {
+          coveredIdf += group.idf;
+          break;
+        }
+      }
+    }
+    const evidence = coveredIdf / totalIdf;
     const score =
       weights.vector * vecNorm[index] +
       weights.lexical * lexNorm[index] +

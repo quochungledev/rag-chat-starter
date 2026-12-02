@@ -20,5 +20,9 @@ jobs:
         run: npm run typecheck
       - name: Run tests
         run: npm test
+      - name: Eval regression gate
+        run: npm run eval
       - name: Reproduce retrieval benchmark
         run: npm run bench
+      - name: Reproduce scaling benchmark
+        run: npm run bench:scale

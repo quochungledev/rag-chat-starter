@@ -1,5 +1,9 @@
-import { chunkText, normalizeWhitespace, stableId } from "./text.ts";
-import { DEFAULT_WEIGHTS, hybridRank, type HitGate, type RankWeights } from "./retrieval.ts";
+import { planChunks, type ChunkStrategy } from "./chunking.ts";
+import { scanDocument } from "./guard.ts";
+import { rerankHits } from "./rerank.ts";
+import { stableId } from "./text.ts";
+import { TfidfIndex } from "./tfidf.ts";
+import { DEFAULT_WEIGHTS, hybridRank, querySignals, type HitGate, type RankWeights } from "./retrieval.ts";
 import { VectorStore } from "./store.ts";
 import type {
   ChatMessage,
@@ -27,42 +31,24 @@ export interface RagOptions {
   chunkOverlap: number;
   topK: number;
   store?: VectorStore;
+  /** Chunking strategy; `heading` is the shipped default. */
+  strategy?: ChunkStrategy;
+  /** Which signal feeds the fused `vector` share: hashed dense or learned TF-IDF. */
+  vectorSignal?: "dense" | "sparse";
+  /** Apply the cross-encoder-proxy reranker to a wider candidate pool. */
+  rerank?: boolean;
+  /** Weight of the first-stage score in the rerank blend (0..1). */
+  rerankWeight?: number;
 }
 
-interface Section {
-  path: string[];
-  body: string;
-}
-
-/**
- * Split markdown into heading-scoped sections so each chunk can carry its
- * heading trail ("Acme Cloud plans > Team"). Small sections keep prices, limits
- * and SLA numbers from being diluted by the rest of the document.
- */
-function splitSections(text: string): Section[] {
-  const lines = normalizeWhitespace(text).split("\n");
-  const stack: string[] = [];
-  const sections: Section[] = [];
-  let buffer: string[] = [];
-  const flush = (): void => {
-    const body = buffer.join("\n").trim();
-    if (body.length > 0) sections.push({ path: [...stack], body });
-    buffer = [];
-  };
-  for (const line of lines) {
-    const heading = /^(#{1,6})\s+(.*)$/.exec(line);
-    if (heading) {
-      flush();
-      const level = heading[1].length;
-      stack.length = Math.max(0, Math.min(stack.length, level - 1));
-      stack[level - 1] = heading[2].trim();
-      stack.length = level;
-      continue;
-    }
-    buffer.push(line);
-  }
-  flush();
-  return sections.length > 0 ? sections : [{ path: [], body: normalizeWhitespace(text) }];
+export interface RetrieveOptions {
+  rerank?: boolean;
+  /** Override the first-stage blend weight for this call (sweeps, tests). */
+  rerankWeight?: number;
+  /** Ablation switch: retrieve poisoned chunks anyway, to show the attack landing. */
+  allowPoisoned?: boolean;
+  /** Override the signal backend for this call (used by the pipeline ablation). */
+  vectorSignal?: "dense" | "sparse";
 }
 
 export class Rag {
@@ -71,7 +57,13 @@ export class Rag {
   readonly chunkOverlap: number;
   readonly topK: number;
   readonly store: VectorStore;
+  readonly strategy: ChunkStrategy;
+  readonly vectorSignal: "dense" | "sparse";
+  readonly rerank: boolean;
+  readonly rerankWeight: number;
   private seq = 0;
+  private sparse: TfidfIndex | null = null;
+  private sparseFittedFor = -1;
 
   constructor(opts: RagOptions) {
     this.embedder = opts.embedder;
@@ -79,17 +71,22 @@ export class Rag {
     this.chunkOverlap = opts.chunkOverlap;
     this.topK = opts.topK;
     this.store = opts.store ?? new VectorStore();
+    this.strategy = opts.strategy ?? "heading";
+    this.vectorSignal = opts.vectorSignal ?? "dense";
+    this.rerank = opts.rerank ?? false;
+    this.rerankWeight = opts.rerankWeight ?? 0.3;
   }
 
   /** Chunk + embed a document and add it to the index. Returns the number of chunks added. */
   async ingest(source: string, text: string): Promise<number> {
-    const parts: string[] = [];
-    for (const section of splitSections(text)) {
-      const trail = section.path.filter((name) => name.length > 0).join(" > ");
-      for (const piece of chunkText(section.body, { size: this.chunkSize, overlap: this.chunkOverlap })) {
-        parts.push(trail.length > 0 ? trail + "\n" + piece : piece);
-      }
-    }
+    // Injection scan happens before embedding: a hostile upload is indexed (so
+    // operators can see it in Sources) but flagged, and retrieval skips it.
+    const scan = scanDocument(text);
+    const parts = planChunks(text, {
+      size: this.chunkSize,
+      overlap: this.chunkOverlap,
+      strategy: this.strategy,
+    });
     if (parts.length === 0) return 0;
     const vectors = await this.embedder.embed(parts);
     this.seq += 1;
@@ -101,9 +98,28 @@ export class Rag {
       index: i,
       text: piece,
       vector: vectors[i],
+      poisoned: scan.poisoned,
     }));
     this.store.add(chunks);
     return chunks.length;
+  }
+
+  /** TF-IDF index refit lazily whenever the corpus changes shape. */
+  private sparseIndex(enabled: boolean): TfidfIndex | null {
+    if (!enabled) return null;
+    if (!this.sparse || this.sparseFittedFor !== this.store.size) {
+      const index = new TfidfIndex();
+      index.fit(this.store.chunks.map((chunk) => chunk.text));
+      this.sparse = index;
+      this.sparseFittedFor = this.store.size;
+    }
+    return this.sparse;
+  }
+
+  /** Force a refit, e.g. after loading a persisted index from disk. */
+  refresh(): void {
+    this.sparse = null;
+    this.sparseFittedFor = -1;
   }
 
   async retrieve(
@@ -111,9 +127,33 @@ export class Rag {
     k = this.topK,
     weights: RankWeights = DEFAULT_WEIGHTS,
     gate: HitGate = "adaptive",
+    opts: RetrieveOptions = {},
   ): Promise<SearchHit[]> {
+    // The sparse signal sees the same synonym expansion BM25 does; without it
+    // "how many people can I invite" never touches a chunk that only says
+    // "seats", and the vector share of the fusion stays at zero.
+    const expandedQuery = querySignals(query).expanded.join(" ");
     const [vec] = await this.embedder.embed([query]);
-    return hybridRank(this.store.chunks, vec, query, k, weights, gate);
+    const signal = opts.vectorSignal ?? this.vectorSignal;
+    const sparse = this.sparseIndex(signal === "sparse");
+    const allScores = sparse ? sparse.scoreAll(expandedQuery) : null;
+
+    const chunks: Chunk[] = [];
+    const vectorScores: number[] = [];
+    for (let i = 0; i < this.store.chunks.length; i += 1) {
+      const chunk = this.store.chunks[i];
+      if (!opts.allowPoisoned && chunk.poisoned) continue;
+      chunks.push(chunk);
+      if (allScores) vectorScores.push(allScores[i]);
+    }
+    if (chunks.length === 0) return [];
+
+    const shouldRerank = opts.rerank ?? this.rerank;
+    const take = shouldRerank ? Math.max(k * 4, 20) : k;
+    const hits = hybridRank(chunks, vec, query, take, weights, gate, {
+      vectorScores: allScores ? vectorScores : undefined,
+    });
+    return shouldRerank ? rerankHits(hits, query, k, opts.rerankWeight ?? this.rerankWeight) : hits;
   }
 
   async composeContext(query: string): Promise<RetrievedContext> {
@@ -154,9 +194,25 @@ export class Rag {
     ];
   }
 
-  stats(): { docs: number; chunks: number; embedder: string } {
+  stats(): {
+    docs: number;
+    chunks: number;
+    embedder: string;
+    strategy: string;
+    vectorSignal: string;
+    rerank: boolean;
+    poisoned: number;
+  } {
     const docs = new Set(this.store.chunks.map((c) => c.docId));
-    return { docs: docs.size, chunks: this.store.size, embedder: this.embedder.kind };
+    return {
+      docs: docs.size,
+      chunks: this.store.size,
+      embedder: this.embedder.kind,
+      strategy: this.strategy,
+      vectorSignal: this.vectorSignal,
+      rerank: this.rerank,
+      poisoned: this.store.chunks.filter((chunk) => chunk.poisoned).length,
+    };
   }
 
   sources(): Array<{ source: string; chunks: number }> {
@@ -166,6 +222,8 @@ export class Rag {
   }
 
   retrievalMode(): string {
-    return "hybrid: bm25 30% · vector 18% · evidence 18% · heading 16% · coverage 10% · phrase 8%";
+    const signal = this.vectorSignal === "sparse" ? "tf-idf sparse" : "hashed dense";
+    const tail = this.rerank ? " · rerank on" : "";
+    return "hybrid: bm25 30% · " + signal + " 18% · evidence 18% · heading 16% · coverage 10% · phrase 8%" + tail;
   }
 }

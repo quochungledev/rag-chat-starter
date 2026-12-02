@@ -1,0 +1,16 @@
+{
+  "note": "Baseline pinned by scripts/eval-gate.ts",
+  "measuredWith": "chunkSize 900 · overlap 150 · heading · sparse · rerank true (alpha 0.3)",
+  "golden": {
+    "hitAtK": 1,
+    "mrr": 1,
+    "citationPrecision": 1,
+    "answerCoverage": 1,
+    "refusalAccuracy": 0.75
+  },
+  "paraphrase": {
+    "hitAtK": 1,
+    "mrr": 0.958,
+    "citationAt1": 0.938
+  }
+}

@@ -4,11 +4,19 @@ import { dirname } from "node:path";
 import { pathToFileURL } from "node:url";
 import { loadConfig, type Config } from "./config.ts";
 import { LocalHashEmbedder, OpenAIEmbedder } from "./embed.ts";
+import { redactPIIString } from "./guard.ts";
 import { ExtractiveModel, OpenAICompatModel, type ChatModel } from "./llm.ts";
 import { Rag } from "./rag.ts";
 import { VectorStore } from "./store.ts";
 import { seedDemoCorpus } from "./seed.ts";
-import { runAblation, runEvaluation, type AblationRow, type EvalReport } from "./evaluation.ts";
+import {
+  runAblation,
+  runChunkingAblation,
+  runEvaluation,
+  type AblationRow,
+  type ChunkingRow,
+  type EvalReport,
+} from "./evaluation.ts";
 import { INDEX_HTML } from "./ui.ts";
 import type { Embedder } from "./types.ts";
 
@@ -113,6 +121,10 @@ export function createApp(config: Config, opts: AppOptions = {}): App {
     chunkSize: config.chunkSize,
     chunkOverlap: config.chunkOverlap,
     topK: config.topK,
+    strategy: config.chunkStrategy,
+    vectorSignal: config.vectorSignal,
+    rerank: config.rerank,
+    rerankWeight: config.rerankWeight,
   });
 
   const ready = (async () => {
@@ -121,6 +133,7 @@ export function createApp(config: Config, opts: AppOptions = {}): App {
         const raw = await readFile(config.dataFile, "utf8");
         const loaded = VectorStore.fromJSON(JSON.parse(raw));
         rag.store.chunks = loaded.chunks;
+        rag.refresh();
       } catch {
         /* first run: no index file yet */
       }
@@ -131,7 +144,14 @@ export function createApp(config: Config, opts: AppOptions = {}): App {
     }
   })();
 
-  let cachedEval: { report: EvalReport; ablation: AblationRow[]; at: number } | null = null;
+  type EvalCache = { report: EvalReport; ablation: AblationRow[]; chunking: ChunkingRow[]; at: number };
+  let cachedEval: EvalCache | null = null;
+  const refreshEval = async (): Promise<EvalCache> => ({
+    report: await runEvaluation(rag),
+    ablation: await runAblation(rag),
+    chunking: await runChunkingAblation(),
+    at: Date.now(),
+  });
   const traces: TraceEntry[] = [];
   const counters = { requests: 0, chat: 0, degraded: 0, refused: 0, tokens: 0, feedbackUp: 0, feedbackDown: 0 };
   let traceSeq = 0;
@@ -144,11 +164,7 @@ export function createApp(config: Config, opts: AppOptions = {}): App {
   async function overview(): Promise<Record<string, unknown>> {
     const now = Date.now();
     if (!cachedEval || now - cachedEval.at > 30_000) {
-      cachedEval = {
-        report: await runEvaluation(rag),
-        ablation: await runAblation(rag),
-        at: now,
-      };
+      cachedEval = await refreshEval();
     }
     const bench = cachedEval;
     return {
@@ -157,9 +173,17 @@ export function createApp(config: Config, opts: AppOptions = {}): App {
       workspace: "Acme Cloud / Support knowledge",
       ...rag.stats(),
       retrievalMode: rag.retrievalMode(),
+      rerankWeight: rag.rerankWeight,
       sources: rag.sources().sort((a, b) => a.source.localeCompare(b.source)),
       eval: bench.report,
       ablation: bench.ablation,
+      chunking: bench.chunking,
+      guard: {
+        // Chunks quarantined at ingest; never returned by retrieval.
+        poisonedChunks: rag.stats().poisoned,
+        policy: "instruction-like uploads are flagged at ingest and excluded from retrieval",
+        pii: "trace fields are redacted before they are written",
+      },
     };
   }
 
@@ -283,7 +307,7 @@ export function createApp(config: Config, opts: AppOptions = {}): App {
       }
 
       if (req.method === "POST" && path === "/api/eval") {
-        cachedEval = { report: await runEvaluation(rag), ablation: await runAblation(rag), at: Date.now() };
+        cachedEval = await refreshEval();
         sendJson(res, 200, cachedEval.report);
         return;
       }
@@ -383,7 +407,7 @@ export function createApp(config: Config, opts: AppOptions = {}): App {
         recordTrace({
           id: traceId,
           at: new Date().toISOString(),
-          question: message.slice(0, 240),
+          question: redactPIIString(message).slice(0, 240),
           topSource: top ? top.chunk.source : null,
           topScore: top ? Number(top.score.toFixed(4)) : 0,
           citations: ctx ? ctx.citations.length : 0,

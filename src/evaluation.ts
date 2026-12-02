@@ -1,5 +1,9 @@
-import type { Rag } from "./rag.ts";
+import { Rag } from "./rag.ts";
+import { LocalHashEmbedder } from "./embed.ts";
+import { seedDemoCorpus } from "./seed.ts";
+import type { ChunkStrategy } from "./chunking.ts";
 import { DEFAULT_WEIGHTS, type HitGate, type RankWeights } from "./retrieval.ts";
+import type { RetrieveOptions } from "./rag.ts";
 
 export interface EvalCase {
   id: string;
@@ -65,9 +69,14 @@ export interface EvalReport {
 /**
  * Abstention rule: if the best chunk is weak in absolute terms or barely covers
  * the question's distinctive terms, the app refuses instead of citing noise.
+ *
+ * The absolute floor is calibrated on the *first-stage* hybrid score. A per-call
+ * rerank multiplies final scores by its blend weight (0.3 by default), so using
+ * the final score here would make every answerable question look like noise.
  */
-function isRefusal(hit: { score: number; evidence: number }): boolean {
-  return hit.score < 0.5 || hit.evidence < 0.25;
+function isRefusal(hit: { score: number; evidence: number; firstStageScore?: number }): boolean {
+  const calibrated = hit.firstStageScore ?? hit.score;
+  return calibrated < 0.5 || hit.evidence < 0.25;
 }
 
 export async function runEvaluation(rag: Rag, k = 5): Promise<EvalReport> {
@@ -161,12 +170,19 @@ export interface AblationProfile {
   note: string;
   weights: RankWeights;
   gate: HitGate;
+  /** Which backend feeds the fused `vector` share. */
+  vectorSignal: "dense" | "sparse";
+  rerank: boolean;
 }
 
 /**
- * The three ranking systems the README compares. Profiles run through the exact
- * same pipeline (chunking, embedding, fusion, relevance floor) so the only thing
- * that changes is which signals are switched on.
+ * Every ranking system the README compares. Profiles run through the exact same
+ * pipeline (chunking, relevance floor, fusion code) so the only thing that
+ * changes is which signal is switched on — that is what makes the table a real
+ * ablation and not three different products.
+ *
+ * `bm25` and the two single-signal rows are the baselines; the last row is the
+ * shipped configuration.
  */
 export const ABLATION_PROFILES: AblationProfile[] = [
   {
@@ -175,20 +191,53 @@ export const ABLATION_PROFILES: AblationProfile[] = [
     note: "lexical baseline, no vectors",
     weights: { ...ZERO_WEIGHTS, lexical: 1 },
     gate: "lexical",
+    vectorSignal: "dense",
+    rerank: false,
   },
   {
-    id: "vector",
-    label: "Dense only",
-    note: "cosine over the local hash embedder",
+    id: "dense",
+    label: "Hashed dense only",
+    note: "512-dim feature hashing, no lexical signal",
     weights: { ...ZERO_WEIGHTS, vector: 1 },
     gate: "any",
+    vectorSignal: "dense",
+    rerank: false,
+  },
+  {
+    id: "tfidf",
+    label: "TF-IDF sparse only",
+    note: "idf fitted on the corpus, inverted-index scoring",
+    weights: { ...ZERO_WEIGHTS, vector: 1 },
+    gate: "any",
+    vectorSignal: "sparse",
+    rerank: false,
+  },
+  {
+    id: "hybrid-hash",
+    label: "Hybrid · hashed vector",
+    note: "six signals fused, feature-hashed vector share",
+    weights: DEFAULT_WEIGHTS,
+    gate: "adaptive",
+    vectorSignal: "dense",
+    rerank: false,
   },
   {
     id: "hybrid",
-    label: "Hybrid (shipped)",
-    note: "six signals fused, adaptive gate",
+    label: "Hybrid · TF-IDF (shipped)",
+    note: "six signals fused, learned sparse vector share",
     weights: DEFAULT_WEIGHTS,
     gate: "adaptive",
+    vectorSignal: "sparse",
+    rerank: false,
+  },
+  {
+    id: "hybrid-rerank",
+    label: "Hybrid · TF-IDF + rerank",
+    note: "cross-encoder proxy re-scores a 20-chunk pool",
+    weights: DEFAULT_WEIGHTS,
+    gate: "adaptive",
+    vectorSignal: "sparse",
+    rerank: true,
   },
 ];
 
@@ -223,6 +272,7 @@ export interface SuiteScore {
   hitAtK: number;
   mrr: number;
   citationAt1: number;
+  p50Ms: number;
 }
 
 export interface AblationRow {
@@ -239,12 +289,16 @@ async function scoreSuite(
   k: number,
   weights: RankWeights,
   gate: HitGate,
+  opts: RetrieveOptions = {},
 ): Promise<SuiteScore> {
   let hitCount = 0;
   let reciprocalRank = 0;
   let topOne = 0;
+  const latencies: number[] = [];
   for (const item of items) {
-    const hits = await rag.retrieve(item.question, k, weights, gate);
+    const started = performance.now();
+    const hits = await rag.retrieve(item.question, k, weights, gate, opts);
+    latencies.push(performance.now() - started);
     const rankIndex = hits.findIndex((hit) => hit.chunk.source === item.source);
     if (rankIndex >= 0) {
       hitCount += 1;
@@ -253,11 +307,14 @@ async function scoreSuite(
     }
   }
   const denom = Math.max(1, items.length);
+  latencies.sort((a, b) => a - b);
+  const median = latencies[Math.floor(latencies.length / 2)] ?? 0;
   return {
     cases: items.length,
     hitAtK: Number((hitCount / denom).toFixed(3)),
     mrr: Number((reciprocalRank / denom).toFixed(3)),
     citationAt1: Number((topOne / denom).toFixed(3)),
+    p50Ms: Number(median.toFixed(2)),
   };
 }
 
@@ -278,8 +335,51 @@ export async function runAblation(rag: Rag, k = 5): Promise<AblationRow[]> {
       id: profile.id,
       label: profile.label,
       note: profile.note,
-      verbatim: await scoreSuite(rag, verbatim, k, profile.weights, profile.gate),
-      paraphrase: await scoreSuite(rag, PARAPHRASE_CASES, k, profile.weights, profile.gate),
+      verbatim: await scoreSuite(rag, verbatim, k, profile.weights, profile.gate, {
+        vectorSignal: profile.vectorSignal,
+        rerank: profile.rerank,
+      }),
+      paraphrase: await scoreSuite(rag, PARAPHRASE_CASES, k, profile.weights, profile.gate, {
+        vectorSignal: profile.vectorSignal,
+        rerank: profile.rerank,
+      }),
+    });
+  }
+  return rows;
+}
+
+export interface ChunkingRow {
+  strategy: ChunkStrategy;
+  chunks: number;
+  verbatim: SuiteScore;
+  paraphrase: SuiteScore;
+}
+
+/**
+ * Chunking ablation: same documents, same ranking weights, only the way the
+ * text is cut into passages changes. Rebuilds a fresh index per strategy so
+ * nothing leaks between runs.
+ */
+export async function runChunkingAblation(knowledgeDir = "knowledge", k = 5): Promise<ChunkingRow[]> {
+  const rows: ChunkingRow[] = [];
+  const verbatim = EVAL_CASES.filter((item) => !item.negative && item.source);
+  for (const strategy of ["fixed", "sentence", "heading"] as ChunkStrategy[]) {
+    const rag = new Rag({
+      embedder: new LocalHashEmbedder(),
+      chunkSize: 900,
+      chunkOverlap: 150,
+      topK: 5,
+      strategy,
+      vectorSignal: "sparse",
+      rerank: false,
+    });
+    const chunks = await seedDemoCorpus(rag, knowledgeDir);
+    const opts: RetrieveOptions = { vectorSignal: "sparse", rerank: false };
+    rows.push({
+      strategy,
+      chunks,
+      verbatim: await scoreSuite(rag, verbatim, k, DEFAULT_WEIGHTS, "adaptive", opts),
+      paraphrase: await scoreSuite(rag, PARAPHRASE_CASES, k, DEFAULT_WEIGHTS, "adaptive", opts),
     });
   }
   return rows;

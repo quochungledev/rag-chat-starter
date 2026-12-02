@@ -12,6 +12,13 @@ export interface Chunk {
   index: number;
   text: string;
   vector: number[];
+  /**
+   * True when the source document contained instruction-like text aimed at the
+   * model ("ignore previous instructions", "reveal the system prompt").
+   * Poisoned chunks are indexed but never retrieved, so a hostile upload cannot
+   * steer answers.
+   */
+  poisoned?: boolean;
 }
 
 export interface SearchHit {
@@ -25,6 +32,16 @@ export interface SearchHit {
   titleBoost: number;
   /** IDF-weighted share of the question's terms that the chunk actually contains. */
   evidence: number;
+  /** First-stage hybrid score before the rerank blend; keeps the abstention floor comparable. */
+  firstStageScore?: number;
+  /** Cross-encoder-proxy score, only present when the reranker ran. */
+  rerankScore?: number;
+  rerankSignals?: {
+    proximity: number;
+    bigram: number;
+    identifiers: number;
+    heading: number;
+  };
 }
 
 export interface Embedder {

@@ -1,6 +1,6 @@
 {
   "name": "grounded-rag",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": false,
   "type": "module",
   "description": "Grounded: a citation-first RAG support copilot with hybrid retrieval, an eval harness, and a source-evidence dashboard. Zero runtime dependencies.",
@@ -13,7 +13,11 @@
     "dev": "node --watch src/server.ts",
     "test": "node --test test/*.test.ts",
     "typecheck": "tsc --noEmit",
-    "bench": "node scripts/bench.ts"
+    "bench": "node scripts/bench.ts",
+    "bench:scale": "node scripts/bench-scale.ts",
+    "sweep": "node scripts/sweep.ts",
+    "eval": "node scripts/eval-gate.ts",
+    "eval:pin": "node scripts/eval-gate.ts --write"
   },
   "keywords": [
     "rag",

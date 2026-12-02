@@ -282,11 +282,23 @@ export const INDEX_HTML = `<!doctype html>
         </div>
         <div class="card sec" style="margin-bottom:14px">
           <h3>Signal ablation</h3>
-          <div class="hint" id="ablHint">Same index, three ranking systems \u2014 verbatim questions vs customer-voice paraphrases.</div>
+          <div class="hint" id="ablHint">One index, six ranking systems \u2014 verbatim questions vs customer-voice paraphrases.</div>
           <table>
             <thead><tr><th>Ranking system</th><th class="num">verbatim hit@5</th><th class="num">verbatim MRR</th><th class="num">verbatim cite@1</th><th class="num">paraphrase hit@5</th><th class="num">paraphrase MRR</th><th class="num">paraphrase cite@1</th></tr></thead>
             <tbody id="ablBody"></tbody>
           </table>
+        </div>
+        <div class="card sec" style="margin-bottom:14px">
+          <h3>Chunking ablation</h3>
+          <div class="hint" id="chunkHint">Same documents and weights \u2014 only the cut changes. Rerank off so the cut is the only variable.</div>
+          <table>
+            <thead><tr><th>Strategy</th><th class="num">chunks</th><th class="num">verbatim hit@5</th><th class="num">verbatim MRR</th><th class="num">paraphrase hit@5</th><th class="num">paraphrase MRR</th></tr></thead>
+            <tbody id="chunkBody"></tbody>
+          </table>
+        </div>
+        <div class="card sec" style="margin-bottom:14px">
+          <h3>Input guardrails</h3>
+          <div class="hint" id="guardHint">\u2014</div>
         </div>
         <div class="card sec" style="margin-bottom:14px">
           <h3>Benchmark results</h3>
@@ -497,12 +509,27 @@ function renderOverview(o){
   var ablRows = '';
   for (var a = 0; a < abl.length; a++){
     var row = abl[a];
-    var shipped = row.id === 'hybrid';
+    var shipped = row.id === 'hybrid-rerank';
     ablRows += '<tr' + (shipped ? ' style="background:rgba(46,230,192,.04)"' : '') + '><td><b>' + esc(row.label) + '</b><div style="color:#5b6a84;font-size:11px">' + esc(row.note) + '</div></td>' +
       '<td class="num">' + pct(row.verbatim.hitAtK) + '</td><td class="num">' + row.verbatim.mrr.toFixed(2) + '</td><td class="num">' + pct(row.verbatim.citationAt1) + '</td>' +
       '<td class="num">' + pct(row.paraphrase.hitAtK) + '</td><td class="num">' + row.paraphrase.mrr.toFixed(2) + '</td><td class="num">' + pct(row.paraphrase.citationAt1) + '</td></tr>';
   }
   $('ablBody').innerHTML = ablRows || '<tr><td colspan="7" style="color:#63718c">benchmark not loaded</td></tr>';
+
+  var chunking = o.chunking || [];
+  var chunkRows = '';
+  for (var k = 0; k < chunking.length; k++){
+    var ch = chunking[k];
+    var best = ch.strategy === 'heading';
+    chunkRows += '<tr' + (best ? ' style="background:rgba(46,230,192,.04)"' : '') + '><td><b>' + esc(ch.strategy) + '</b></td><td class="num">' + ch.chunks + '</td>' +
+      '<td class="num">' + pct(ch.verbatim.hitAtK) + '</td><td class="num">' + ch.verbatim.mrr.toFixed(2) + '</td>' +
+      '<td class="num">' + pct(ch.paraphrase.hitAtK) + '</td><td class="num">' + ch.paraphrase.mrr.toFixed(2) + '</td></tr>';
+  }
+  $('chunkBody').innerHTML = chunkRows || '<tr><td colspan="6" style="color:#63718c">benchmark not loaded</td></tr>';
+
+  var guard = o.guard || {};
+  $('guardHint').textContent =
+    (guard.poisonedChunks || 0) + ' chunk(s) quarantined at ingest \u00b7 ' + (guard.policy || '') + ' \u00b7 ' + (guard.pii || '');
 }
 
 async function loadOverview(){
