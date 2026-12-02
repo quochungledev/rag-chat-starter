@@ -1,4 +1,6 @@
-import type { Chunk, SearchHit } from "./types.ts";
+import type { Chunk } from "./types.ts";
+
+export type VectorHit = { chunk: Chunk; score: number };
 
 export function cosine(a: number[], b: number[]): number {
   const n = Math.min(a.length, b.length);
@@ -30,8 +32,8 @@ export class VectorStore {
     this.chunks = [];
   }
 
-  search(query: number[], k: number): SearchHit[] {
-    const scored: SearchHit[] = this.chunks.map((chunk) => ({
+  search(query: number[], k: number): VectorHit[] {
+    const scored: VectorHit[] = this.chunks.map((chunk) => ({
       chunk,
       score: cosine(query, chunk.vector),
     }));

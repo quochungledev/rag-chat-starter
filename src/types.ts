@@ -16,7 +16,15 @@ export interface Chunk {
 
 export interface SearchHit {
   chunk: Chunk;
+  /** Final hybrid score in the 0..1 range. */
   score: number;
+  vectorScore: number;
+  lexicalScore: number;
+  coverage: number;
+  phraseBoost: number;
+  titleBoost: number;
+  /** IDF-weighted share of the question's terms that the chunk actually contains. */
+  evidence: number;
 }
 
 export interface Embedder {
@@ -30,6 +38,10 @@ export interface Citation {
   source: string;
   score: number;
   snippet: string;
+  vectorScore: number;
+  lexicalScore: number;
+  coverage: number;
+  evidence: number;
 }
 
 export interface RetrievedContext {

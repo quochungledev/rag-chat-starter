@@ -1,4 +1,5 @@
-import { chunkText, stableId } from "./text.ts";
+import { chunkText, normalizeWhitespace, stableId } from "./text.ts";
+import { hybridRank } from "./retrieval.ts";
 import { VectorStore } from "./store.ts";
 import type {
   ChatMessage,
@@ -28,6 +29,42 @@ export interface RagOptions {
   store?: VectorStore;
 }
 
+interface Section {
+  path: string[];
+  body: string;
+}
+
+/**
+ * Split markdown into heading-scoped sections so each chunk can carry its
+ * heading trail ("Acme Cloud plans > Team"). Small sections keep prices, limits
+ * and SLA numbers from being diluted by the rest of the document.
+ */
+function splitSections(text: string): Section[] {
+  const lines = normalizeWhitespace(text).split("\n");
+  const stack: string[] = [];
+  const sections: Section[] = [];
+  let buffer: string[] = [];
+  const flush = (): void => {
+    const body = buffer.join("\n").trim();
+    if (body.length > 0) sections.push({ path: [...stack], body });
+    buffer = [];
+  };
+  for (const line of lines) {
+    const heading = /^(#{1,6})\s+(.*)$/.exec(line);
+    if (heading) {
+      flush();
+      const level = heading[1].length;
+      stack.length = Math.max(0, Math.min(stack.length, level - 1));
+      stack[level - 1] = heading[2].trim();
+      stack.length = level;
+      continue;
+    }
+    buffer.push(line);
+  }
+  flush();
+  return sections.length > 0 ? sections : [{ path: [], body: normalizeWhitespace(text) }];
+}
+
 export class Rag {
   readonly embedder: Embedder;
   readonly chunkSize: number;
@@ -46,7 +83,13 @@ export class Rag {
 
   /** Chunk + embed a document and add it to the index. Returns the number of chunks added. */
   async ingest(source: string, text: string): Promise<number> {
-    const parts = chunkText(text, { size: this.chunkSize, overlap: this.chunkOverlap });
+    const parts: string[] = [];
+    for (const section of splitSections(text)) {
+      const trail = section.path.filter((name) => name.length > 0).join(" > ");
+      for (const piece of chunkText(section.body, { size: this.chunkSize, overlap: this.chunkOverlap })) {
+        parts.push(trail.length > 0 ? trail + "\n" + piece : piece);
+      }
+    }
     if (parts.length === 0) return 0;
     const vectors = await this.embedder.embed(parts);
     this.seq += 1;
@@ -65,7 +108,7 @@ export class Rag {
 
   async retrieve(query: string, k = this.topK): Promise<SearchHit[]> {
     const [vec] = await this.embedder.embed([query]);
-    return this.store.search(vec, k);
+    return hybridRank(this.store.chunks, vec, query, k);
   }
 
   async composeContext(query: string): Promise<RetrievedContext> {
@@ -75,10 +118,25 @@ export class Rag {
       source: h.chunk.source,
       score: Number(h.score.toFixed(4)),
       snippet: trimSnippet(h.chunk.text, 240),
+      vectorScore: Number(h.vectorScore.toFixed(4)),
+      lexicalScore: Number(h.lexicalScore.toFixed(4)),
+      coverage: Number(h.coverage.toFixed(4)),
+      evidence: Number(h.evidence.toFixed(4)),
     }));
     const blocks = hits.map(
       (h, i) =>
-        "[" + (i + 1) + "] source: " + h.chunk.source + " (score " + h.score.toFixed(3) + ")\n" + h.chunk.text,
+        "[" +
+        (i + 1) +
+        "] source: " +
+        h.chunk.source +
+        " (hybrid " +
+        h.score.toFixed(3) +
+        ", vector " +
+        h.vectorScore.toFixed(3) +
+        ", bm25 " +
+        h.lexicalScore.toFixed(3) +
+        ")\n" +
+        h.chunk.text,
     );
     const prompt = blocks.length > 0 ? blocks.join("\n\n---\n\n") : "(no relevant context found)";
     return { prompt, citations, hits };
@@ -100,5 +158,9 @@ export class Rag {
     const map = new Map<string, number>();
     for (const c of this.store.chunks) map.set(c.source, (map.get(c.source) ?? 0) + 1);
     return Array.from(map.entries()).map(([source, chunks]) => ({ source, chunks }));
+  }
+
+  retrievalMode(): string {
+    return "hybrid: bm25 30% · vector 18% · evidence 18% · heading 16% · coverage 10% · phrase 8%";
   }
 }

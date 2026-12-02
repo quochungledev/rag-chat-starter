@@ -6,11 +6,28 @@ export function normalizeWhitespace(text: string): string {
     .trim();
 }
 
+const STOPWORDS = new Set([
+  "the", "a", "an", "of", "to", "in", "on", "at", "by", "for", "from", "with", "and", "or",
+  "is", "are", "was", "were", "be", "been", "being", "do", "does", "did", "can", "could",
+  "would", "should", "will", "shall", "may", "might", "must", "i", "you", "your", "we", "our",
+  "it", "its", "this", "that", "these", "those", "there", "here", "how", "what", "when",
+  "where", "which", "who", "whom", "why", "much", "many", "get", "got", "have", "has", "had",
+  "if", "not", "no", "yes", "any", "all", "some", "my", "me", "us", "they", "them", "their",
+]);
+
 export function tokenize(text: string): string[] {
   return normalizeWhitespace(text)
     .toLowerCase()
     .split(/[^a-z0-9]+/i)
-    .filter((t) => t.length >= 2 && t.length <= 40);
+    .filter((t) => t.length >= 2 && t.length <= 40 && !STOPWORDS.has(t))
+    .map(foldPlural);
+}
+
+/** Light plural folding so "plans"/"plan" and "seats"/"seat" line up. */
+export function foldPlural(token: string): string {
+  if (token.length < 4 || !token.endsWith("s")) return token;
+  if (token.endsWith("ss") || token.endsWith("us") || token.endsWith("is")) return token;
+  return token.slice(0, -1);
 }
 
 export interface ChunkOptions {

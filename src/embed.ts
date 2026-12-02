@@ -18,7 +18,7 @@ export class LocalHashEmbedder implements Embedder {
   readonly kind = "local-hash";
   readonly dim: number;
 
-  constructor(dim = 256) {
+  constructor(dim = 512) {
     this.dim = Math.max(32, dim);
   }
 
@@ -28,17 +28,26 @@ export class LocalHashEmbedder implements Embedder {
 
   private embedOne(text: string): number[] {
     const v = new Array<number>(this.dim).fill(0);
-    for (const tok of tokenize(text)) {
-      const h = hash32(tok);
-      const idx = (h >>> 0) % this.dim;
-      const sign = (h & 0x80000000) === 0 ? 1 : -1;
-      v[idx] += sign;
+    const tokens = tokenize(text);
+    for (let i = 0; i < tokens.length; i++) {
+      this.addFeature(v, tokens[i], 1);
+      // Word bigrams keep word order alive without a tokenizer dependency.
+      if (i > 0) this.addFeature(v, tokens[i - 1] + "_" + tokens[i], 0.5);
     }
+    // Sublinear term frequency: repeated boilerplate cannot dominate a chunk.
+    for (let i = 0; i < v.length; i++) v[i] = Math.sign(v[i]) * Math.sqrt(Math.abs(v[i]));
     let norm = 0;
     for (const x of v) norm += x * x;
     norm = Math.sqrt(norm) || 1;
     for (let i = 0; i < v.length; i++) v[i] = v[i] / norm;
     return v;
+  }
+
+  private addFeature(v: number[], feature: string, weight: number): void {
+    const h = hash32(feature);
+    const idx = (h >>> 0) % this.dim;
+    const sign = (h & 0x80000000) === 0 ? 1 : -1;
+    v[idx] += sign * weight;
   }
 }
 

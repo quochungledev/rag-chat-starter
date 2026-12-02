@@ -1,9 +1,9 @@
 {
-  "name": "rag-chat-starter",
+  "name": "grounded-rag",
   "version": "0.1.0",
   "private": false,
   "type": "module",
-  "description": "Zero-dependency, provider-agnostic RAG chat starter: ingest docs, retrieve with citations, stream grounded answers over any OpenAI-compatible API.",
+  "description": "Grounded: a citation-first RAG support copilot with hybrid retrieval, an eval harness, and a source-evidence dashboard. Zero runtime dependencies.",
   "license": "MIT",
   "engines": {
     "node": ">=22.18"
@@ -16,13 +16,17 @@
   },
   "keywords": [
     "rag",
+    "retrieval-augmented-generation",
+    "hybrid-search",
+    "bm25",
+    "citations",
     "llm",
     "openai",
-    "retrieval-augmented-generation",
-    "vector-search",
-    "typescript"
+    "typescript",
+    "evaluation"
   ],
   "devDependencies": {
+    "@types/node": "^26.6.11",
     "typescript": "^5.6.0"
   }
 }

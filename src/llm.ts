@@ -84,7 +84,7 @@ export class ExtractiveModel implements ChatModel {
     const question = [...messages].reverse().find((m) => m.role === "user")?.content ?? "";
     const blocks: Array<{ ref: string; source: string; text: string }> = [];
     for (const m of system.matchAll(BLOCK_RE)) {
-      blocks.push({ ref: m[1], source: m[2].replace(/\s*\(score[^)]*\)\s*$/, "").trim(), text: m[3] });
+      blocks.push({ ref: m[1], source: m[2].replace(/\s*\([^)]*\)\s*$/, "").trim(), text: m[3] });
     }
     let answer: string;
     if (blocks.length === 0) {
@@ -92,16 +92,25 @@ export class ExtractiveModel implements ChatModel {
         "I could not find anything relevant in the indexed documents for \"" + question + "\". " +
         "Try ingesting more material first.";
     } else {
-      const lines: string[] = ["Here is what I found in your documents:"];
-      for (const b of blocks.slice(0, 3)) {
-        const flat = b.text.replace(/\s+/g, " ").trim();
-        const sentences = flat.split(/(?<=[.!?])\s+/).slice(0, 2).join(" ");
-        lines.push("");
-        lines.push("[" + b.ref + "] " + b.source + " \u2014 " + sentences);
+      // Keep the offline answer in the same shape as a grounded LLM reply:
+      // a direct, quotable answer drawn from the top chunk. The UI already
+      // renders per-source citations, so no inline markers are needed here.
+      const split = (text: string) => {
+        const lines = text.trim().split(/\n+/);
+        const head = lines.length > 1 ? lines[0].split(">").pop()!.trim() : "";
+        const body = (lines.length > 1 ? lines.slice(1).join(" ") : lines[0])
+          .replace(/\s+/g, " ").trim();
+        return { head, body };
+      };
+      const first = split(blocks[0].text);
+      answer = (first.head ? first.head + ": " : "") +
+        first.body.split(/(?<=[.!?])\s+/).slice(0, 2).join(" ");
+      for (const b of blocks.slice(1)) {
+        if (b.source === blocks[0].source) continue;
+        const extra = split(b.text).body.split(/(?<=[.!?])\s+/)[0];
+        if (extra && extra.length > 40) answer += " " + extra;
+        break;
       }
-      lines.push("");
-      lines.push("(Offline extractive mode. Set OPENAI_API_KEY for full LLM-generated answers.)");
-      answer = lines.join("\n");
     }
     for (const token of answer.match(/.{1,24}/gs) ?? [answer]) {
       yield token;

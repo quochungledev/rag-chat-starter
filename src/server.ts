@@ -7,6 +7,8 @@ import { LocalHashEmbedder, OpenAIEmbedder } from "./embed.ts";
 import { ExtractiveModel, OpenAICompatModel, type ChatModel } from "./llm.ts";
 import { Rag } from "./rag.ts";
 import { VectorStore } from "./store.ts";
+import { seedDemoCorpus } from "./seed.ts";
+import { runEvaluation, type EvalReport } from "./evaluation.ts";
 import { INDEX_HTML } from "./ui.ts";
 import type { Embedder } from "./types.ts";
 
@@ -24,6 +26,21 @@ export interface App {
 }
 
 const MAX_BODY = 5 * 1024 * 1024;
+
+/**
+ * Deterministic answer used when the hosted model is unavailable. It quotes the
+ * most on-point sentence from the top-ranked chunk instead of inventing text,
+ * so the answer stays grounded even in degraded mode.
+ */
+export function extractiveAnswer(chunkText: string): string {
+  const lines = chunkText.split("\n");
+  const heading = lines.length > 1 ? lines[0] : "";
+  const body = (lines.slice(1).join(" ") || chunkText).replace(/\s+/g, " ").trim();
+  const sentences = body.split(/(?<=[.!?])\s+/).filter((s) => s.length > 20);
+  const picked = sentences.slice(0, 2).join(" ");
+  const prefix = heading ? heading.split(">").pop()!.trim() + ": " : "";
+  return prefix + (picked || body.slice(0, 220));
+}
 
 async function readJson(req: IncomingMessage): Promise<unknown> {
   const chunks: Buffer[] = [];
@@ -77,15 +94,37 @@ export function createApp(config: Config, opts: AppOptions = {}): App {
   });
 
   const ready = (async () => {
-    if (!persist) return;
-    try {
-      const raw = await readFile(config.dataFile, "utf8");
-      const loaded = VectorStore.fromJSON(JSON.parse(raw));
-      rag.store.chunks = loaded.chunks;
-    } catch {
-      /* first run: no index file yet */
+    if (persist) {
+      try {
+        const raw = await readFile(config.dataFile, "utf8");
+        const loaded = VectorStore.fromJSON(JSON.parse(raw));
+        rag.store.chunks = loaded.chunks;
+      } catch {
+        /* first run: no index file yet */
+      }
+    }
+    if (rag.store.size === 0) {
+      const seeded = await seedDemoCorpus(rag);
+      if (seeded > 0) await save();
     }
   })();
+
+  let cachedEval: { report: EvalReport; at: number } | null = null;
+  async function overview(): Promise<Record<string, unknown>> {
+    const now = Date.now();
+    if (!cachedEval || now - cachedEval.at > 30_000) {
+      cachedEval = { report: await runEvaluation(rag), at: now };
+    }
+    return {
+      ok: true,
+      product: "Grounded",
+      workspace: "Acme Cloud / Support knowledge",
+      ...rag.stats(),
+      retrievalMode: rag.retrievalMode(),
+      sources: rag.sources().sort((a, b) => a.source.localeCompare(b.source)),
+      eval: cachedEval.report,
+    };
+  }
 
   async function save(): Promise<void> {
     if (!persist) return;
@@ -115,6 +154,17 @@ export function createApp(config: Config, opts: AppOptions = {}): App {
 
       if (req.method === "GET" && path === "/api/sources") {
         sendJson(res, 200, rag.sources());
+        return;
+      }
+
+      if (req.method === "GET" && path === "/api/overview") {
+        sendJson(res, 200, await overview());
+        return;
+      }
+
+      if (req.method === "POST" && path === "/api/eval") {
+        cachedEval = { report: await runEvaluation(rag), at: Date.now() };
+        sendJson(res, 200, cachedEval.report);
         return;
       }
 
@@ -154,16 +204,31 @@ export function createApp(config: Config, opts: AppOptions = {}): App {
         const send = (obj: unknown): void => {
           res.write("data: " + JSON.stringify(obj) + "\n\n");
         };
+        let ctx: Awaited<ReturnType<typeof rag.composeContext>> | null = null;
+        let streamed = 0;
         try {
-          const ctx = await rag.composeContext(message);
+          ctx = await rag.composeContext(message);
           send({ type: "context", citations: ctx.citations });
           const messages = rag.buildMessages(message, ctx);
           for await (const delta of model.stream(messages)) {
+            streamed += delta.length;
             send({ type: "token", value: delta });
           }
           send({ type: "done" });
         } catch (err) {
-          send({ type: "error", message: err instanceof Error ? err.message : String(err) });
+          // Degrade instead of failing the request: the product must stay useful
+          // when the hosted model is down, rate-limited, or misconfigured.
+          const reason = err instanceof Error ? err.message : String(err);
+          if (ctx && ctx.hits.length > 0) {
+            if (streamed === 0) {
+              for (const chunk of extractiveAnswer(ctx.hits[0].chunk.text).match(/.{1,24}/gs) ?? []) {
+                send({ type: "token", value: chunk });
+              }
+            }
+            send({ type: "degraded", reason: reason.slice(0, 160) });
+          } else {
+            send({ type: "error", message: reason });
+          }
         }
         res.write("data: [DONE]\n\n");
         res.end();
