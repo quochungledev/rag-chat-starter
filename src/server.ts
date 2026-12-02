@@ -8,7 +8,7 @@ import { ExtractiveModel, OpenAICompatModel, type ChatModel } from "./llm.ts";
 import { Rag } from "./rag.ts";
 import { VectorStore } from "./store.ts";
 import { seedDemoCorpus } from "./seed.ts";
-import { runEvaluation, type EvalReport } from "./evaluation.ts";
+import { runAblation, runEvaluation, type AblationRow, type EvalReport } from "./evaluation.ts";
 import { INDEX_HTML } from "./ui.ts";
 import type { Embedder } from "./types.ts";
 
@@ -26,6 +26,28 @@ export interface App {
 }
 
 const MAX_BODY = 5 * 1024 * 1024;
+const MAX_TRACES = 200;
+
+export interface TraceEntry {
+  id: string;
+  at: string;
+  question: string;
+  topSource: string | null;
+  topScore: number;
+  citations: number;
+  tokens: number;
+  retrievalMs: number;
+  totalMs: number;
+  degraded: boolean;
+  feedback: "up" | "down" | null;
+}
+
+function quantile(values: number[], q: number): number {
+  if (values.length === 0) return 0;
+  const sorted = [...values].sort((a, b) => a - b);
+  const idx = Math.min(sorted.length - 1, Math.floor(q * (sorted.length - 1) + 0.5));
+  return Number(sorted[idx].toFixed(1));
+}
 
 /**
  * Deterministic answer used when the hosted model is unavailable. It quotes the
@@ -109,12 +131,26 @@ export function createApp(config: Config, opts: AppOptions = {}): App {
     }
   })();
 
-  let cachedEval: { report: EvalReport; at: number } | null = null;
+  let cachedEval: { report: EvalReport; ablation: AblationRow[]; at: number } | null = null;
+  const traces: TraceEntry[] = [];
+  const counters = { requests: 0, chat: 0, degraded: 0, refused: 0, tokens: 0, feedbackUp: 0, feedbackDown: 0 };
+  let traceSeq = 0;
+
+  function recordTrace(entry: TraceEntry): void {
+    traces.unshift(entry);
+    if (traces.length > MAX_TRACES) traces.length = MAX_TRACES;
+  }
+
   async function overview(): Promise<Record<string, unknown>> {
     const now = Date.now();
     if (!cachedEval || now - cachedEval.at > 30_000) {
-      cachedEval = { report: await runEvaluation(rag), at: now };
+      cachedEval = {
+        report: await runEvaluation(rag),
+        ablation: await runAblation(rag),
+        at: now,
+      };
     }
+    const bench = cachedEval;
     return {
       ok: true,
       product: "Grounded",
@@ -122,7 +158,8 @@ export function createApp(config: Config, opts: AppOptions = {}): App {
       ...rag.stats(),
       retrievalMode: rag.retrievalMode(),
       sources: rag.sources().sort((a, b) => a.source.localeCompare(b.source)),
-      eval: cachedEval.report,
+      eval: bench.report,
+      ablation: bench.ablation,
     };
   }
 
@@ -140,6 +177,20 @@ export function createApp(config: Config, opts: AppOptions = {}): App {
     try {
       const url = new URL(req.url ?? "/", "http://localhost");
       const path = url.pathname;
+      const startedAt = performance.now();
+      res.on("finish", () => {
+        counters.requests += 1;
+        if (process.env.GROUNDED_SILENT === "1") return;
+        console.log(
+          JSON.stringify({
+            t: new Date().toISOString(),
+            method: req.method,
+            path,
+            status: res.statusCode,
+            ms: Math.round(performance.now() - startedAt),
+          }),
+        );
+      });
 
       if (req.method === "GET" && (path === "/" || path === "/index.html")) {
         res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
@@ -162,9 +213,97 @@ export function createApp(config: Config, opts: AppOptions = {}): App {
         return;
       }
 
+      if (req.method === "GET" && path === "/api/traces") {
+        const latencies = traces.map((t) => t.retrievalMs);
+        sendJson(res, 200, {
+          traces,
+          count: traces.length,
+          p50Ms: quantile(latencies, 0.5),
+          p95Ms: quantile(latencies, 0.95),
+        });
+        return;
+      }
+
+      if (req.method === "GET" && path === "/api/metrics") {
+        const report = cachedEval?.report;
+        const lines = [
+          "# HELP grounded_documents Number of indexed source documents",
+          "# TYPE grounded_documents gauge",
+          "grounded_documents " + rag.stats().docs,
+          "# HELP grounded_chunks Number of embedded chunks in the index",
+          "# TYPE grounded_chunks gauge",
+          "grounded_chunks " + rag.stats().chunks,
+          "# HELP grounded_requests_total HTTP requests served",
+          "# TYPE grounded_requests_total counter",
+          "grounded_requests_total " + counters.requests,
+          "# HELP grounded_chat_requests_total Chat requests streamed",
+          "# TYPE grounded_chat_requests_total counter",
+          "grounded_chat_requests_total " + counters.chat,
+          "# HELP grounded_degraded_total Answers served by the extractive fallback",
+          "# TYPE grounded_degraded_total counter",
+          "grounded_degraded_total " + counters.degraded,
+          "# HELP grounded_refusals_total Questions refused for lack of evidence",
+          "# TYPE grounded_refusals_total counter",
+          "grounded_refusals_total " + counters.refused,
+          "# HELP grounded_eval_hit_at_k Golden-set retrieval hit rate",
+          "# TYPE grounded_eval_hit_at_k gauge",
+          "grounded_eval_hit_at_k " + (report ? report.hitAtK : 0),
+          "# HELP grounded_eval_citation_precision Golden-set citation@1 rate",
+          "# TYPE grounded_eval_citation_precision gauge",
+          "grounded_eval_citation_precision " + (report ? report.citationPrecision : 0),
+          "# HELP grounded_feedback_total Operator feedback on streamed answers",
+          "# TYPE grounded_feedback_total counter",
+          'grounded_feedback_total{verdict="up"} ' + counters.feedbackUp,
+          'grounded_feedback_total{verdict="down"} ' + counters.feedbackDown,
+          "# HELP grounded_answer_tokens_total Characters streamed to users",
+          "# TYPE grounded_answer_tokens_total counter",
+          "grounded_answer_tokens_total " + counters.tokens,
+          "",
+        ];
+        res.writeHead(200, { "content-type": "text/plain; version=0.0.4; charset=utf-8" });
+        res.end(lines.join("\n"));
+        return;
+      }
+
+      if (req.method === "DELETE" && path === "/api/documents") {
+        const source = (url.searchParams.get("source") ?? "").trim();
+        if (!source) {
+          sendJson(res, 400, { error: "source is required" });
+          return;
+        }
+        const removed = rag.store.removeSource(source);
+        if (removed === 0) {
+          sendJson(res, 404, { error: "source not found", source });
+          return;
+        }
+        cachedEval = null;
+        await save();
+        sendJson(res, 200, { ok: true, source, removed, ...rag.stats() });
+        return;
+      }
+
       if (req.method === "POST" && path === "/api/eval") {
-        cachedEval = { report: await runEvaluation(rag), at: Date.now() };
+        cachedEval = { report: await runEvaluation(rag), ablation: await runAblation(rag), at: Date.now() };
         sendJson(res, 200, cachedEval.report);
+        return;
+      }
+
+      if (req.method === "POST" && path === "/api/feedback") {
+        const body = (await readJson(req)) as { id?: string; verdict?: string };
+        const verdict = body.verdict === "down" ? "down" : body.verdict === "up" ? "up" : null;
+        const trace = traces.find((entry) => entry.id === body.id);
+        if (!verdict || !trace) {
+          sendJson(res, 404, { error: "unknown trace or verdict" });
+          return;
+        }
+        if (trace.feedback !== verdict) {
+          if (trace.feedback === "up") counters.feedbackUp -= 1;
+          if (trace.feedback === "down") counters.feedbackDown -= 1;
+          if (verdict === "up") counters.feedbackUp += 1;
+          else counters.feedbackDown += 1;
+        }
+        trace.feedback = verdict;
+        sendJson(res, 200, { ok: true, id: trace.id, feedback: trace.feedback, up: counters.feedbackUp, down: counters.feedbackDown });
         return;
       }
 
@@ -206,12 +345,20 @@ export function createApp(config: Config, opts: AppOptions = {}): App {
         };
         let ctx: Awaited<ReturnType<typeof rag.composeContext>> | null = null;
         let streamed = 0;
+        let retrievalMs = 0;
+        let degraded = false;
+        const traceId = "t" + ++traceSeq;
+        counters.chat += 1;
         try {
+          const retrievalStarted = performance.now();
           ctx = await rag.composeContext(message);
-          send({ type: "context", citations: ctx.citations });
+          retrievalMs = performance.now() - retrievalStarted;
+          if (ctx.citations.length === 0) counters.refused += 1;
+          send({ type: "context", citations: ctx.citations, traceId });
           const messages = rag.buildMessages(message, ctx);
           for await (const delta of model.stream(messages)) {
             streamed += delta.length;
+            counters.tokens += delta.length;
             send({ type: "token", value: delta });
           }
           send({ type: "done" });
@@ -219,6 +366,8 @@ export function createApp(config: Config, opts: AppOptions = {}): App {
           // Degrade instead of failing the request: the product must stay useful
           // when the hosted model is down, rate-limited, or misconfigured.
           const reason = err instanceof Error ? err.message : String(err);
+          degraded = true;
+          counters.degraded += 1;
           if (ctx && ctx.hits.length > 0) {
             if (streamed === 0) {
               for (const chunk of extractiveAnswer(ctx.hits[0].chunk.text).match(/.{1,24}/gs) ?? []) {
@@ -230,6 +379,20 @@ export function createApp(config: Config, opts: AppOptions = {}): App {
             send({ type: "error", message: reason });
           }
         }
+        const top = ctx && ctx.hits.length > 0 ? ctx.hits[0] : null;
+        recordTrace({
+          id: traceId,
+          at: new Date().toISOString(),
+          question: message.slice(0, 240),
+          topSource: top ? top.chunk.source : null,
+          topScore: top ? Number(top.score.toFixed(4)) : 0,
+          citations: ctx ? ctx.citations.length : 0,
+          tokens: streamed,
+          retrievalMs: Number(retrievalMs.toFixed(1)),
+          totalMs: Number((performance.now() - startedAt).toFixed(1)),
+          degraded,
+          feedback: null,
+        });
         res.write("data: [DONE]\n\n");
         res.end();
         return;

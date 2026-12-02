@@ -12,7 +12,8 @@
     "start": "node src/server.ts",
     "dev": "node --watch src/server.ts",
     "test": "node --test test/*.test.ts",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "bench": "node scripts/bench.ts"
   },
   "keywords": [
     "rag",

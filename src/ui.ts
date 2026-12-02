@@ -106,6 +106,17 @@ export const INDEX_HTML = `<!doctype html>
   th.num{text-align:right}
 
   .empty{padding:24px 14px;text-align:center;color:var(--muted2);font-size:11.5px;line-height:1.5}
+  .form{display:flex;flex-direction:column;gap:9px}
+  .form label{font-size:10px;letter-spacing:.1em;text-transform:uppercase;color:var(--muted2)}
+  .form input[type=text],.form textarea{width:100%;background:#0b1220;border:1px solid var(--line2);border-radius:9px;color:var(--text);font:inherit;font-size:12px;padding:8px 10px;outline:none}
+  .form textarea{min-height:132px;resize:vertical;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11.5px;line-height:1.5}
+  .form input[type=text]:focus,.form textarea:focus{border-color:#3b4f7a}
+  .form .actions{display:flex;align-items:center;gap:10px}
+  .form .note{font-size:10.5px;color:var(--muted2);line-height:1.4}
+  .drop{border:1px dashed var(--line2);border-radius:10px;padding:9px;text-align:center;font-size:11px;color:var(--muted2);cursor:pointer}
+  .drop:hover{border-color:#3b4f7a;color:#c6d2ea}
+  .del{background:transparent;border:1px solid var(--line2);color:#97a6c4;border-radius:6px;font-size:10px;padding:1px 6px;cursor:pointer;margin-left:8px}
+  .del:hover{border-color:rgba(255,139,139,.45);color:#ffb3b3}
   .view{display:none}
   .view.on{display:block}
 
@@ -137,6 +148,13 @@ export const INDEX_HTML = `<!doctype html>
   .tile.good .val{color:#8ff0dd}
   .qfoot{display:flex;gap:12px;margin-top:8px;font-size:10px;color:var(--muted2)}
   .qfoot b{color:#a9b8d6;font-variant-numeric:tabular-nums}
+
+  .fbrow{display:flex;align-items:center;gap:8px;margin-top:14px;font-size:12px;color:#63718c}
+  .fbrow .fb{border:1px solid #1e2a3f;background:#0e1420;color:#a9b8d6;font:inherit;font-size:11px;
+    padding:4px 10px;border-radius:7px;cursor:pointer}
+  .fbrow .fb:hover{border-color:#3b4f7a;color:#e7eefc}
+  .fbrow .fb.on{border-color:#2ee6c0;color:#2ee6c0;background:rgba(46,230,192,.08)}
+  .fbrow .fbn{color:#2ee6c0;font-variant-numeric:tabular-nums}
 
   ::-webkit-scrollbar{width:9px;height:9px}
   ::-webkit-scrollbar-thumb{background:#1b2436;border-radius:9px;border:2px solid transparent;background-clip:content-box}
@@ -227,6 +245,12 @@ export const INDEX_HTML = `<!doctype html>
         <div class="card answer">
           <div class="alabel"><span>Grounded answer</span><span class="ameta" id="ameta">waiting for a question</span></div>
           <div class="atext" id="atext"><span style="color:#63718c">Ask the copilot a question \u2014 it streams an answer and cites the exact source chunks it used.</span></div>
+          <div class="fbrow" id="fbRow" style="display:none">
+            <span>Was this answer right?</span>
+            <button class="fb" data-verdict="up" type="button">Yes</button>
+            <button class="fb" data-verdict="down" type="button">No</button>
+            <span class="fbn" id="fbNote"></span>
+          </div>
           <div class="cite-row" id="citeRow"></div>
         </div>
 
@@ -257,6 +281,14 @@ export const INDEX_HTML = `<!doctype html>
           <button class="btn" id="rerun">Re-run benchmark</button>
         </div>
         <div class="card sec" style="margin-bottom:14px">
+          <h3>Signal ablation</h3>
+          <div class="hint" id="ablHint">Same index, three ranking systems \u2014 verbatim questions vs customer-voice paraphrases.</div>
+          <table>
+            <thead><tr><th>Ranking system</th><th class="num">verbatim hit@5</th><th class="num">verbatim MRR</th><th class="num">verbatim cite@1</th><th class="num">paraphrase hit@5</th><th class="num">paraphrase MRR</th><th class="num">paraphrase cite@1</th></tr></thead>
+            <tbody id="ablBody"></tbody>
+          </table>
+        </div>
+        <div class="card sec" style="margin-bottom:14px">
           <h3>Benchmark results</h3>
           <div class="hint" id="evalHint">\u2014</div>
           <table>
@@ -270,17 +302,39 @@ export const INDEX_HTML = `<!doctype html>
         <div class="head">
           <div>
             <h2>Sources</h2>
-            <div class="sub">Every answer is bounded by these documents. Add or replace them any time.</div>
+            <div class="sub">Every answer is bounded by these documents. Add or remove them any time \u2014 the index rebuilds instantly.</div>
           </div>
         </div>
-        <div class="card sec" id="sourcesCard"><h3>Indexed documents</h3><div class="hint">markdown \u00b7 chunked with overlap, each chunk embedded locally</div><div id="srcList"></div></div>
+        <div class="grid2">
+          <div class="card sec">
+            <h3>Add a document</h3>
+            <div class="hint">Markdown or plain text. Headings become the citation trail.</div>
+            <form class="form" id="ingestForm">
+              <label for="ingName">Source name</label>
+              <input type="text" id="ingName" placeholder="support/returns.md" autocomplete="off" />
+              <label for="ingText">Document text</label>
+              <textarea id="ingText" placeholder="# Returns policy&#10;&#10;Annual subscribers can request a refund within 30 days."></textarea>
+              <div class="actions">
+                <button class="btn" type="submit" id="ingBtn">Add to index</button>
+                <span class="note" id="ingNote">chunked + embedded locally \u2014 nothing leaves the box</span>
+              </div>
+              <div class="drop" id="ingDrop">or drop a .md / .txt file here</div>
+              <input type="file" id="ingFile" accept=".md,.markdown,.txt" style="display:none" />
+            </form>
+          </div>
+          <div class="card sec" id="sourcesCard">
+            <h3>Indexed documents</h3>
+            <div class="hint" id="srcHint">markdown \u00b7 chunked with overlap, each chunk embedded locally</div>
+            <div id="srcList"></div>
+          </div>
+        </div>
       </section>
 
       <section class="view" id="view-traces">
         <div class="head">
           <div><h2>Traces</h2><div class="sub">Session-level retrieval log: question, chosen source, score, latency.</div></div>
         </div>
-        <div class="card sec"><h3>Query history</h3><div class="hint">In-memory for this session.</div><table><thead><tr><th>Question</th><th>Top source</th><th class="num">Score</th><th class="num">ms</th></tr></thead><tbody id="traceBody2"></tbody></table></div>
+        <div class="card sec"><h3>Query history</h3><div class="hint" id="traceHint">Server-side ring buffer of the last 200 questions.</div><table><thead><tr><th>Question</th><th>Top source</th><th class="num">Score</th><th class="num">ms</th><th class="num">chars</th><th class="num">feedback</th></tr></thead><tbody id="traceBody2"></tbody></table></div>
       </section>
     </div>
   </main>
@@ -388,9 +442,10 @@ function renderTraces(){
   var body = '';
   for (var i = 0; i < state.traces.length; i++){
     var t = state.traces[i];
-    body += '<tr><td>' + esc(t.q.length > 46 ? t.q.slice(0, 45) + '\u2026' : t.q) + '</td><td>' + esc(t.src || '\u2014') + '</td><td class="num">' + t.score.toFixed(2) + '</td><td class="num">' + Math.round(t.ms) + '</td></tr>';
+    var signal = t.feedback === 'up' ? 'useful' : t.feedback === 'down' ? 'flagged' : (t.degraded ? 'fallback' : '\u2014');
+    body += '<tr><td>' + esc(t.q.length > 46 ? t.q.slice(0, 45) + '\u2026' : t.q) + '</td><td>' + esc(t.src || '\u2014') + '</td><td class="num">' + t.score.toFixed(2) + '</td><td class="num">' + Math.round(t.ms) + '</td><td class="num">' + (t.chars || 0) + '</td><td class="num ' + (t.feedback === 'down' ? 'no' : '') + '">' + signal + '</td></tr>';
   }
-  if (!body) body = '<tr><td colspan="4" style="color:#63718c">No traces yet this session.</td></tr>';
+  if (!body) body = '<tr><td colspan="6" style="color:#63718c">No traces yet this session.</td></tr>';
   $('traceBody2').innerHTML = body;
   var mini = '';
   for (var k = 0; k < Math.min(4, state.traces.length); k++){
@@ -424,10 +479,11 @@ function renderOverview(o){
   for (var i = 0; i < o.sources.length; i++){
     var d = o.sources[i];
     cov += '<div class="srcrow"><span class="fn">' + esc(d.source) + '</span><span class="bar"><i style="width:' + Math.round(d.chunks / maxChunks * 100) + '%"></i></span><span class="n">' + d.chunks + '</span></div>';
-    src += '<div class="srcrow"><span class="fn">' + esc(d.source) + '</span><span class="n">' + d.chunks + ' chunks</span></div>';
+    src += '<div class="srcrow"><span class="fn">' + esc(d.source) + '</span><span class="n">' + d.chunks + ' chunks</span><button class="del" data-source="' + esc(d.source) + '" title="Remove from index">remove</button></div>';
   }
   $('covList').innerHTML = cov;
   $('srcList').innerHTML = src;
+  $('srcHint').textContent = o.docs + ' documents \u00b7 ' + o.chunks + ' chunks \u00b7 ' + o.embedder;
   $('evalHint').textContent = o.eval.cases + ' cases \u00b7 k=' + o.eval.k + ' \u00b7 hit@5 ' + pct(o.eval.hitAtK) + ' \u00b7 mrr ' + o.eval.mrr.toFixed(2) + ' \u00b7 coverage ' + pct(o.eval.answerCoverage) + ' \u00b7 refusal ' + pct(o.eval.refusalAccuracy);
 
   var rows = '';
@@ -436,6 +492,17 @@ function renderOverview(o){
     rows += '<tr><td>' + esc(c.id) + '</td><td>' + esc(c.question) + '</td><td class="num">' + (c.rank === null ? '\u2014' : c.rank) + '</td><td class="num">' + c.topScore.toFixed(2) + '</td><td class="num">' + Math.round(c.latencyMs) + '</td><td class="num ' + (c.passed ? 'ok' : 'no') + '">' + (c.passed ? 'pass' : 'fail') + '</td></tr>';
   }
   $('evalBody').innerHTML = rows;
+
+  var abl = o.ablation || [];
+  var ablRows = '';
+  for (var a = 0; a < abl.length; a++){
+    var row = abl[a];
+    var shipped = row.id === 'hybrid';
+    ablRows += '<tr' + (shipped ? ' style="background:rgba(46,230,192,.04)"' : '') + '><td><b>' + esc(row.label) + '</b><div style="color:#5b6a84;font-size:11px">' + esc(row.note) + '</div></td>' +
+      '<td class="num">' + pct(row.verbatim.hitAtK) + '</td><td class="num">' + row.verbatim.mrr.toFixed(2) + '</td><td class="num">' + pct(row.verbatim.citationAt1) + '</td>' +
+      '<td class="num">' + pct(row.paraphrase.hitAtK) + '</td><td class="num">' + row.paraphrase.mrr.toFixed(2) + '</td><td class="num">' + pct(row.paraphrase.citationAt1) + '</td></tr>';
+  }
+  $('ablBody').innerHTML = ablRows || '<tr><td colspan="7" style="color:#63718c">benchmark not loaded</td></tr>';
 }
 
 async function loadOverview(){
@@ -443,9 +510,24 @@ async function loadOverview(){
   renderOverview(await res.json());
 }
 
+async function loadTraces(){
+  try {
+    var res = await fetch('/api/traces');
+    var data = await res.json();
+    state.traces = data.traces.map(function(t){ return { q: t.question, src: t.topSource, score: t.topScore, ms: t.totalMs, chars: t.tokens, feedback: t.feedback, degraded: t.degraded }; });
+    renderTraces();
+    $('traceHint').textContent = data.count + ' questions \u00b7 retrieval p50 ' + data.p50Ms.toFixed(1) + ' ms \u00b7 p95 ' + data.p95Ms.toFixed(1) + ' ms \u00b7 server-side ring buffer';
+  } catch (err) {}
+}
+
 async function ask(message){
   if (!message) return;
   $('ask').disabled = true;
+  $('fbRow').style.display = 'none';
+  $('fbNote').textContent = '';
+  var fbBtns = document.querySelectorAll('#fbRow .fb');
+  for (var b = 0; b < fbBtns.length; b++) fbBtns[b].className = 'fb';
+  state.traceId = null;
   $('ameta').textContent = 'retrieving\u2026';
   $('atext').innerHTML = '<span style="color:#63718c">Searching the index\u2026</span>';
   $('citeRow').innerHTML = '';
@@ -476,6 +558,7 @@ async function ask(message){
             var obj = JSON.parse(data);
             if (obj.type === 'context'){
               cites = obj.citations;
+              state.traceId = obj.traceId || null;
               renderEvidence(cites);
               renderCiteRow(cites);
               $('ameta').textContent = cites.length + ' sources \u00b7 retrieving';
@@ -492,10 +575,12 @@ async function ask(message){
     }
     renderAnswer(answer || 'I could not find that in the indexed documents.', false);
     var ms = performance.now() - started;
-    var top = cites && cites.length ? cites[0] : null;
     $('ameta').textContent = (cites ? cites.length : 0) + ' sources \u00b7 ' + Math.round(ms) + ' ms \u00b7 ' + (degraded ? 'grounded \u00b7 extractive' : 'grounded');
-    state.traces.unshift({ q: message, src: top ? top.source : null, score: top ? top.score : 0, ms: ms });
-    renderTraces();
+    if (state.traceId){
+      $('fbRow').style.display = 'flex';
+      $('fbNote').textContent = 'logged to trace ' + state.traceId;
+    }
+    await loadTraces();
   } catch (err){
     $('atext').textContent = 'Request failed: ' + err.message;
   }
@@ -503,6 +588,21 @@ async function ask(message){
 }
 
 $('ask').addEventListener('click', function(){ ask($('q').value.trim()); });
+
+var fbRow = $('fbRow');
+fbRow.addEventListener('click', async function(e){
+  var btn = e.target && e.target.closest ? e.target.closest('.fb') : null;
+  if (!btn || !state.traceId) return;
+  var verdict = btn.getAttribute('data-verdict');
+  btn.className = 'fb on';
+  try {
+    await fetch('/api/feedback', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ id: state.traceId, verdict: verdict }) });
+    $('fbNote').textContent = verdict === 'up' ? 'thanks \u2014 marked useful' : 'thanks \u2014 flagged for review';
+    await loadTraces();
+  } catch (err) {
+    $('fbNote').textContent = 'could not record feedback';
+  }
+});
 $('q').addEventListener('keydown', function(e){ if (e.key === 'Enter'){ e.preventDefault(); ask($('q').value.trim()); } });
 
 var samples = document.querySelectorAll('#samples .chip');
@@ -521,11 +621,69 @@ $('rerun').addEventListener('click', async function(){
 
 $('openIngest').addEventListener('click', function(){ setView('sources'); });
 
+$('ingestForm').addEventListener('submit', async function(e){
+  e.preventDefault();
+  var source = $('ingName').value.trim() || 'document-' + Date.now() + '.md';
+  var text = $('ingText').value;
+  if (!text.trim()){
+    $('ingNote').textContent = 'paste or drop some text first';
+    return;
+  }
+  $('ingBtn').disabled = true;
+  $('ingBtn').textContent = 'Indexing\u2026';
+  try {
+    var res = await fetch('/api/ingest', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ source: source, text: text }) });
+    var data = await res.json();
+    if (data.error) throw new Error(data.error);
+    $('ingNote').textContent = data.added + ' chunks indexed from ' + source;
+    $('ingText').value = '';
+    $('ingName').value = '';
+    await loadOverview();
+  } catch (err){
+    $('ingNote').textContent = 'failed: ' + err.message;
+  }
+  $('ingBtn').disabled = false;
+  $('ingBtn').textContent = 'Add to index';
+});
+
+$('ingDrop').addEventListener('click', function(){ $('ingFile').click(); });
+$('ingDrop').addEventListener('dragover', function(e){ e.preventDefault(); this.style.borderColor = '#3b4f7a'; });
+$('ingDrop').addEventListener('dragleave', function(){ this.style.borderColor = ''; });
+$('ingDrop').addEventListener('drop', async function(e){
+  e.preventDefault();
+  this.style.borderColor = '';
+  var f = e.dataTransfer && e.dataTransfer.files ? e.dataTransfer.files[0] : null;
+  if (!f) return;
+  $('ingName').value = f.name;
+  $('ingText').value = await f.text();
+});
+$('ingFile').addEventListener('change', async function(){
+  var f = this.files && this.files[0];
+  if (!f) return;
+  $('ingName').value = f.name;
+  $('ingText').value = await f.text();
+});
+
+$('srcList').addEventListener('click', async function(e){
+  var btn = e.target && e.target.closest ? e.target.closest('.del') : null;
+  if (!btn) return;
+  var source = btn.getAttribute('data-source');
+  if (!window.confirm('Remove ' + source + ' from the index?')) return;
+  btn.disabled = true;
+  try {
+    await fetch('/api/documents?source=' + encodeURIComponent(source), { method: 'DELETE' });
+    await loadOverview();
+  } catch (err){
+    btn.disabled = false;
+  }
+});
+
 loadOverview().then(function(){
   var demo = 'What uptime SLA does Enterprise include?';
   $('q').value = demo;
   ask(demo);
 });
+loadTraces();
 </script>
 </body>
 </html>`;

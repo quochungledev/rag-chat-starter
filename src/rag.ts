@@ -1,5 +1,5 @@
 import { chunkText, normalizeWhitespace, stableId } from "./text.ts";
-import { hybridRank } from "./retrieval.ts";
+import { DEFAULT_WEIGHTS, hybridRank, type HitGate, type RankWeights } from "./retrieval.ts";
 import { VectorStore } from "./store.ts";
 import type {
   ChatMessage,
@@ -106,9 +106,14 @@ export class Rag {
     return chunks.length;
   }
 
-  async retrieve(query: string, k = this.topK): Promise<SearchHit[]> {
+  async retrieve(
+    query: string,
+    k = this.topK,
+    weights: RankWeights = DEFAULT_WEIGHTS,
+    gate: HitGate = "adaptive",
+  ): Promise<SearchHit[]> {
     const [vec] = await this.embedder.embed([query]);
-    return hybridRank(this.store.chunks, vec, query, k);
+    return hybridRank(this.store.chunks, vec, query, k, weights, gate);
   }
 
   async composeContext(query: string): Promise<RetrievedContext> {

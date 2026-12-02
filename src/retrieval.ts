@@ -5,6 +5,26 @@ const SYNONYMS: Record<string, string[]> = {
   cost: ["price", "pricing", "fee"],
   pricing: ["cost", "plan", "fee"],
   price: ["cost", "pricing", "fee"],
+  money: ["refund", "refunded", "billing", "invoice", "paid"],
+  back: ["refund", "refunded"],
+  paid: ["billing", "invoice", "refund"],
+  yearly: ["annual", "year"],
+  annual: ["yearly", "year"],
+  invite: ["seat", "seats", "member", "members"],
+  member: ["seat", "seats", "invite"],
+  seats: ["seat", "member", "people"],
+  password: ["sso", "saml", "sign", "login"],
+  sign: ["sso", "saml", "login", "password"],
+  login: ["sso", "saml", "sign", "password"],
+  down: ["status", "outage", "availability"],
+  offline: ["status", "outage", "availability", "uptime"],
+  phone: ["call", "support"],
+  ticket: ["support", "help", "ticket"],
+  human: ["support", "response", "ticket"],
+  country: ["region", "residency"],
+  europe: ["eu", "region", "residency"],
+  document: ["data", "content", "document"],
+  documents: ["data", "content", "document"],
   refund: ["refunded", "money", "back"],
   cancel: ["cancellation", "terminate"],
   support: ["help", "response", "ticket"],
@@ -132,6 +152,18 @@ export const DEFAULT_WEIGHTS: RankWeights = {
 };
 
 /**
+ * Relevance floor applied after fusion.
+ * - `lexical`: a hit must share at least one literal query term or the heading.
+ * - `adaptive`: the same, unless the dense score is decisively high — this is what
+ *   lets a paraphrased question ("my money back") still reach the refund policy
+ *   without lowering the bar for unrelated questions.
+ * - `any`: dense-only ablation mode; nothing but the score floor applies.
+ */
+export type HitGate = "lexical" | "adaptive" | "any";
+
+export const ADAPTIVE_VECTOR_FLOOR = 0.55;
+
+/**
  * Hybrid retrieval: BM25 + dense cosine + IDF-weighted evidence + heading match
  * + query coverage + adjacent-phrase boost.
  *
@@ -150,6 +182,7 @@ export function hybridRank(
   query: string,
   k: number,
   weights: RankWeights = DEFAULT_WEIGHTS,
+  gate: HitGate = "adaptive",
 ): SearchHit[] {
   if (chunks.length === 0) return [];
   const signals = querySignals(query);
@@ -175,9 +208,9 @@ export function hybridRank(
   const totalIdf = signals.unique.reduce((sum, term) => sum + idf(term), 0) || 1;
 
   const ranked: SearchHit[] = chunks.map((chunk, index) => {
-    const cov = coverage(chunk.text, signals.unique);
+    const cov = coverage(chunk.text, signals.expanded);
     const phrase = phraseBoost(chunk.text, signals);
-    const title = titleBoost(chunk, signals.unique);
+    const title = titleBoost(chunk, signals.expanded);
     const present = new Set(tokenize(chunk.text));
     const evidence = signals.unique.reduce((sum, term) => sum + (present.has(term) ? idf(term) : 0), 0) / totalIdf;
     const score =
@@ -202,5 +235,11 @@ export function hybridRank(
   ranked.sort((a, b) => b.score - a.score || b.coverage - a.coverage);
   return ranked
     .slice(0, Math.max(1, k))
-    .filter((hit) => hit.score > 0.04 && (hit.coverage > 0 || hit.lexicalScore > 0));
+    .filter((hit) => {
+      if (hit.score <= 0.04) return false;
+      const lexicalSignal = hit.coverage > 0 || hit.lexicalScore > 0;
+      if (gate === "any") return lexicalSignal || hit.vectorScore > 0.2;
+      if (gate === "lexical") return lexicalSignal;
+      return lexicalSignal || hit.vectorScore >= ADAPTIVE_VECTOR_FLOOR;
+    });
 }

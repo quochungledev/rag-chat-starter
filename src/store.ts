@@ -32,6 +32,13 @@ export class VectorStore {
     this.chunks = [];
   }
 
+  /** Drop every chunk that came from one source document. Returns chunks removed. */
+  removeSource(source: string): number {
+    const before = this.chunks.length;
+    this.chunks = this.chunks.filter((chunk) => chunk.source !== source);
+    return before - this.chunks.length;
+  }
+
   search(query: number[], k: number): VectorHit[] {
     const scored: VectorHit[] = this.chunks.map((chunk) => ({
       chunk,
