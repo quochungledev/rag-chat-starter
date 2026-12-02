@@ -1,9 +1,10 @@
-import { Rag } from "./rag.ts";
+import { Rag, passesEvidenceGate } from "./rag.ts";
 import { LocalHashEmbedder } from "./embed.ts";
 import { seedDemoCorpus } from "./seed.ts";
 import type { ChunkStrategy } from "./chunking.ts";
 import { DEFAULT_WEIGHTS, type HitGate, type RankWeights } from "./retrieval.ts";
 import type { RetrieveOptions } from "./rag.ts";
+import { followUpSupported, resolveFollowUp } from "./dialog.ts";
 
 export interface EvalCase {
   id: string;
@@ -74,11 +75,6 @@ export interface EvalReport {
  * rerank multiplies final scores by its blend weight (0.3 by default), so using
  * the final score here would make every answerable question look like noise.
  */
-function isRefusal(hit: { score: number; evidence: number; firstStageScore?: number }): boolean {
-  const calibrated = hit.firstStageScore ?? hit.score;
-  return calibrated < 0.5 || hit.evidence < 0.25;
-}
-
 export async function runEvaluation(rag: Rag, k = 5): Promise<EvalReport> {
   const results: EvalCaseResult[] = [];
   let hitCount = 0;
@@ -96,7 +92,7 @@ export async function runEvaluation(rag: Rag, k = 5): Promise<EvalReport> {
     const top = hits[0];
     if (item.negative) {
       refusals += 1;
-      const passed = !top || isRefusal(top);
+      const passed = !top || !passesEvidenceGate(top);
       if (passed) refusalPasses += 1;
       results.push({
         id: item.id,
@@ -383,4 +379,165 @@ export async function runChunkingAblation(knowledgeDir = "knowledge", k = 5): Pr
     });
   }
   return rows;
+}
+
+/* ------------------------------------------------------------------ */
+/* Conversational follow-ups                                          */
+/* ------------------------------------------------------------------ */
+
+export interface FollowUpCase {
+  id: string;
+  /** The user's first question — self-contained. */
+  previous: string;
+  /** The follow-up fragment that arrives on its own, with no noun of its own. */
+  followUp: string;
+  /** Expected source; `null` means the correct behaviour is to refuse. */
+  source: string | null;
+}
+
+/**
+ * 14 real follow-ups, written the way a customer actually continues a thread.
+ * They are deliberately fragmentary ("And monthly?", "What about Team?"), which
+ * is exactly the input a keyword index cannot handle on its own.
+ */
+export const FOLLOW_UP_CASES: FollowUpCase[] = [
+  { id: "f-team-sla", previous: "What uptime SLA does Enterprise include?", followUp: "What about Team?", source: "sla.md" },
+  { id: "f-monthly-refund", previous: "How long do annual subscribers have to request a refund?", followUp: "And monthly?", source: "refunds.md" },
+  { id: "f-enterprise-support", previous: "How fast does Pro support respond?", followUp: "What about Enterprise?", source: "support.md" },
+  { id: "f-move-region", previous: "Which data residency regions are available?", followUp: "Can I move my workspace between them?", source: "data-residency.md" },
+  { id: "f-webhook-timeout", previous: "How many times are webhooks retried?", followUp: "What if the endpoint times out?", source: "integrations.md" },
+  { id: "f-vat-annual", previous: "Can I download a VAT invoice?", followUp: "And for annual plans?", source: "billing.md" },
+  { id: "f-status-incidents", previous: "Where can I check the current uptime status?", followUp: "Does it show incidents?", source: "sla.md" },
+  { id: "f-transit", previous: "What encryption is used at rest?", followUp: "And in transit?", source: "security.md" },
+  { id: "f-hours-utc", previous: "What hours is support available?", followUp: "Is that UTC+7?", source: "support.md" },
+  { id: "f-singapore", previous: "Are my documents stored in Europe?", followUp: "What about Singapore?", source: "data-residency.md" },
+  { id: "f-soc2-request", previous: "Can I get a SOC 2 report?", followUp: "How do I request it?", source: "security.md" },
+  { id: "f-annual-refund", previous: "Can I get a refund on a monthly subscription?", followUp: "What about annual?", source: "refunds.md" },
+  { id: "f-mobile-app", previous: "How long do annual subscribers have to request a refund?", followUp: "What about a mobile app?", source: null },
+  { id: "f-crypto", previous: "How long do annual subscribers have to request a refund?", followUp: "Do you accept crypto?", source: null },
+];
+
+export interface FollowUpRow {
+  id: string;
+  previous: string;
+  followUp: string;
+  source: string | null;
+  /** Rank of the expected source when the fragment is retrieved as-is. */
+  naiveRank: number | null;
+  /** Rank of the expected source after dialogue fusion. */
+  fusedRank: number | null;
+  naiveTopSource: string | null;
+  fusedTopSource: string | null;
+  naiveRefused: boolean;
+  fusedRefused: boolean;
+  rewritten: boolean;
+  rewriteReason: string;
+  standalone: string;
+  latencyMs: number;
+}
+
+export interface FollowUpReport {
+  cases: number;
+  positives: number;
+  negatives: number;
+  naiveHitAt1: number;
+  naiveHitAtK: number;
+  fusedHitAt1: number;
+  fusedHitAtK: number;
+  rewrites: number;
+  naiveNegativesRefused: number;
+  fusedNegativesRefused: number;
+  p50Ms: number;
+  rows: FollowUpRow[];
+}
+
+/**
+ * Measure what the dialogue layer buys us. For every case we retrieve twice:
+ * once on the raw fragment ("naive", what the app did before v0.3) and once on
+ * the fused standalone query. The delta is the point of `src/dialog.ts`.
+ */
+export async function runFollowUpSuite(rag: Rag, k = 5): Promise<FollowUpReport> {
+  const rows: FollowUpRow[] = [];
+  const vocabulary = rag.vocabulary();
+  let naiveHit1 = 0;
+  let naiveHitK = 0;
+  let fusedHit1 = 0;
+  let fusedHitK = 0;
+  let positives = 0;
+  let negatives = 0;
+  let naiveNegativesRefused = 0;
+  let fusedNegativesRefused = 0;
+  let rewrites = 0;
+
+  for (const item of FOLLOW_UP_CASES) {
+    const resolved = resolveFollowUp(item.followUp, [{ question: item.previous, standalone: item.previous }], vocabulary);
+    const started = performance.now();
+    const naiveHits = await rag.retrieve(item.followUp, k);
+    const fusedHits = await rag.retrieve(resolved.query, k);
+    const latencyMs = performance.now() - started;
+    if (resolved.rewritten) rewrites += 1;
+
+    const rankOf = (hits: typeof naiveHits): number | null => {
+      if (!item.source) return null;
+      const index = hits.findIndex((hit) => hit.chunk.source === item.source);
+      return index >= 0 ? index + 1 : null;
+    };
+    const naiveRank = rankOf(naiveHits);
+    const fusedRank = rankOf(fusedHits);
+    const naiveRefused = naiveHits.length === 0 || !passesEvidenceGate(naiveHits[0]);
+    const fusedRefused =
+      fusedHits.length === 0 ||
+      !passesEvidenceGate(fusedHits[0]) ||
+      (resolved.rewritten &&
+        !followUpSupported(
+          item.followUp,
+          fusedHits.slice(0, 3).map((hit) => hit.chunk.text),
+        ));
+
+    if (item.source) {
+      positives += 1;
+      if (naiveRank === 1) naiveHit1 += 1;
+      if (naiveRank !== null) naiveHitK += 1;
+      if (fusedRank === 1) fusedHit1 += 1;
+      if (fusedRank !== null) fusedHitK += 1;
+    } else {
+      negatives += 1;
+      if (naiveRefused) naiveNegativesRefused += 1;
+      if (fusedRefused) fusedNegativesRefused += 1;
+    }
+
+    rows.push({
+      id: item.id,
+      previous: item.previous,
+      followUp: item.followUp,
+      source: item.source,
+      naiveRank,
+      fusedRank,
+      naiveTopSource: naiveHits[0]?.chunk.source ?? null,
+      fusedTopSource: fusedHits[0]?.chunk.source ?? null,
+      naiveRefused,
+      fusedRefused,
+      rewritten: resolved.rewritten,
+      rewriteReason: resolved.reason,
+      standalone: resolved.query,
+      latencyMs,
+    });
+  }
+
+  const latencies = rows.map((row) => row.latencyMs).sort((a, b) => a - b);
+  const round = (value: number): number => Number(value.toFixed(3));
+  return {
+    cases: rows.length,
+    positives,
+    negatives,
+    naiveHitAt1: round(naiveHit1 / Math.max(1, positives)),
+    naiveHitAtK: round(naiveHitK / Math.max(1, positives)),
+    fusedHitAt1: round(fusedHit1 / Math.max(1, positives)),
+    fusedHitAtK: round(fusedHitK / Math.max(1, positives)),
+    rewrites,
+    naiveNegativesRefused,
+    fusedNegativesRefused,
+    p50Ms: round(latencies[Math.floor(latencies.length / 2)] ?? 0),
+    rows,
+  };
 }

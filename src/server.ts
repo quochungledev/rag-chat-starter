@@ -7,15 +7,18 @@ import { LocalHashEmbedder, OpenAIEmbedder } from "./embed.ts";
 import { redactPIIString } from "./guard.ts";
 import { ExtractiveModel, OpenAICompatModel, type ChatModel } from "./llm.ts";
 import { Rag } from "./rag.ts";
+import { followUpSupported, resolveFollowUp, type DialogueTurn } from "./dialog.ts";
 import { VectorStore } from "./store.ts";
 import { seedDemoCorpus } from "./seed.ts";
 import {
   runAblation,
   runChunkingAblation,
   runEvaluation,
+  runFollowUpSuite,
   type AblationRow,
   type ChunkingRow,
   type EvalReport,
+  type FollowUpReport,
 } from "./evaluation.ts";
 import { INDEX_HTML } from "./ui.ts";
 import type { Embedder } from "./types.ts";
@@ -35,19 +38,43 @@ export interface App {
 
 const MAX_BODY = 5 * 1024 * 1024;
 const MAX_TRACES = 200;
+const MAX_TURNS = 8;
+const MAX_SESSIONS = 50;
+const SESSION_TTL_MS = 60 * 60 * 1000;
+/** Rough list price per million tokens; only an estimate, never billed here. */
+const INPUT_USD_PER_MTOK = Number(process.env.PRICE_INPUT_PER_MTOK ?? 0.15);
+const OUTPUT_USD_PER_MTOK = Number(process.env.PRICE_OUTPUT_PER_MTOK ?? 0.6);
 
 export interface TraceEntry {
   id: string;
   at: string;
   question: string;
+  standalone: string;
+  rewritten: boolean;
+  sessionId: string;
   topSource: string | null;
   topScore: number;
   citations: number;
   tokens: number;
   retrievalMs: number;
+  generationMs: number;
   totalMs: number;
   degraded: boolean;
+  costUsd: number;
   feedback: "up" | "down" | null;
+}
+
+export interface ConversationTurn {
+  question: string;
+  standalone: string;
+  answer: string;
+  at: string;
+}
+
+export interface Conversation {
+  id: string;
+  turns: ConversationTurn[];
+  updatedAt: number;
 }
 
 function quantile(values: number[], q: number): number {
@@ -144,17 +171,62 @@ export function createApp(config: Config, opts: AppOptions = {}): App {
     }
   })();
 
-  type EvalCache = { report: EvalReport; ablation: AblationRow[]; chunking: ChunkingRow[]; at: number };
+  type EvalCache = {
+    report: EvalReport;
+    ablation: AblationRow[];
+    chunking: ChunkingRow[];
+    followUps: FollowUpReport;
+    at: number;
+  };
   let cachedEval: EvalCache | null = null;
   const refreshEval = async (): Promise<EvalCache> => ({
     report: await runEvaluation(rag),
     ablation: await runAblation(rag),
     chunking: await runChunkingAblation(),
+    followUps: await runFollowUpSuite(rag),
     at: Date.now(),
   });
   const traces: TraceEntry[] = [];
-  const counters = { requests: 0, chat: 0, degraded: 0, refused: 0, tokens: 0, feedbackUp: 0, feedbackDown: 0 };
+  const conversations = new Map<string, Conversation>();
+  const counters = {
+    requests: 0,
+    chat: 0,
+    degraded: 0,
+    refused: 0,
+    rewritten: 0,
+    tokens: 0,
+    costUsd: 0,
+    feedbackUp: 0,
+    feedbackDown: 0,
+  };
   let traceSeq = 0;
+  let conversationSeq = 0;
+
+  function sweepConversations(): void {
+    const now = Date.now();
+    for (const [id, convo] of conversations) {
+      if (now - convo.updatedAt > SESSION_TTL_MS) conversations.delete(id);
+    }
+    while (conversations.size > MAX_SESSIONS) {
+      let oldest: Conversation | null = null;
+      for (const convo of conversations.values()) {
+        if (!oldest || convo.updatedAt < oldest.updatedAt) oldest = convo;
+      }
+      if (!oldest) break;
+      conversations.delete(oldest.id);
+    }
+  }
+
+  function conversationFor(id: string | undefined): Conversation {
+    sweepConversations();
+    if (id) {
+      const existing = conversations.get(id);
+      if (existing) return existing;
+    }
+    const created: Conversation = { id: "c" + ++conversationSeq, turns: [], updatedAt: Date.now() };
+    conversations.set(created.id, created);
+    return created;
+  }
 
   function recordTrace(entry: TraceEntry): void {
     traces.unshift(entry);
@@ -178,6 +250,7 @@ export function createApp(config: Config, opts: AppOptions = {}): App {
       eval: bench.report,
       ablation: bench.ablation,
       chunking: bench.chunking,
+      followUps: bench.followUps,
       guard: {
         // Chunks quarantined at ingest; never returned by retrieval.
         poisonedChunks: rag.stats().poisoned,
@@ -242,8 +315,24 @@ export function createApp(config: Config, opts: AppOptions = {}): App {
         sendJson(res, 200, {
           traces,
           count: traces.length,
+          rewrites: traces.filter((t) => t.rewritten).length,
           p50Ms: quantile(latencies, 0.5),
           p95Ms: quantile(latencies, 0.95),
+        });
+        return;
+      }
+
+      if (req.method === "GET" && path.startsWith("/api/conversations/")) {
+        const id = decodeURIComponent(path.slice("/api/conversations/".length));
+        const convo = conversations.get(id);
+        if (!convo) {
+          sendJson(res, 404, { error: "unknown session", sessionId: id });
+          return;
+        }
+        sendJson(res, 200, {
+          id: convo.id,
+          turns: convo.turns,
+          updatedAt: new Date(convo.updatedAt).toISOString(),
         });
         return;
       }
@@ -269,6 +358,12 @@ export function createApp(config: Config, opts: AppOptions = {}): App {
           "# HELP grounded_refusals_total Questions refused for lack of evidence",
           "# TYPE grounded_refusals_total counter",
           "grounded_refusals_total " + counters.refused,
+          "# HELP grounded_rewrites_total Follow-ups rewritten into standalone queries",
+          "# TYPE grounded_rewrites_total counter",
+          "grounded_rewrites_total " + counters.rewritten,
+          "# HELP grounded_estimated_cost_usd_total Estimated model spend at list price",
+          "# TYPE grounded_estimated_cost_usd_total counter",
+          "grounded_estimated_cost_usd_total " + counters.costUsd.toFixed(6),
           "# HELP grounded_eval_hit_at_k Golden-set retrieval hit rate",
           "# TYPE grounded_eval_hit_at_k gauge",
           "grounded_eval_hit_at_k " + (report ? report.hitAtK : 0),
@@ -347,18 +442,27 @@ export function createApp(config: Config, opts: AppOptions = {}): App {
 
       if (req.method === "POST" && path === "/api/reset") {
         rag.store.clear();
+        conversations.clear();
         await save();
         sendJson(res, 200, { ok: true });
         return;
       }
 
       if (req.method === "POST" && path === "/api/chat") {
-        const body = (await readJson(req)) as { message?: string };
+        const body = (await readJson(req)) as { message?: string; sessionId?: string };
         const message = (body.message ?? "").trim();
         if (!message) {
           sendJson(res, 400, { error: "message is required" });
           return;
         }
+        const convo = conversationFor(body.sessionId);
+        const history: DialogueTurn[] = convo.turns.map((turn) => ({
+          question: turn.question,
+          standalone: turn.standalone,
+        }));
+        const resolved = resolveFollowUp(message, history, rag.vocabulary());
+        if (resolved.rewritten) counters.rewritten += 1;
+
         res.writeHead(200, {
           "content-type": "text/event-stream; charset=utf-8",
           "cache-control": "no-cache, no-transform",
@@ -371,20 +475,100 @@ export function createApp(config: Config, opts: AppOptions = {}): App {
         let streamed = 0;
         let retrievalMs = 0;
         let degraded = false;
+        let suppressed: string | null = null;
+        let answerText = "";
+        let turnCommitted = false;
         const traceId = "t" + ++traceSeq;
         counters.chat += 1;
         try {
           const retrievalStarted = performance.now();
-          ctx = await rag.composeContext(message);
+          ctx = await rag.composeContext(resolved.query);
           retrievalMs = performance.now() - retrievalStarted;
+          if (
+            resolved.rewritten &&
+            ctx.hits.length > 0 &&
+            !followUpSupported(
+              message,
+              ctx.hits.slice(0, 3).map((hit) => hit.chunk.text),
+            )
+          ) {
+            // The fusion retrieved the previous topic, but none of the new
+            // turn's terms appear in the evidence: that is a topic change into
+            // unknown territory, so refuse rather than answer the old question.
+            suppressed = "follow-up terms absent from retrieved evidence";
+            ctx = { prompt: "(no relevant context found)", citations: [], hits: [] };
+          }
           if (ctx.citations.length === 0) counters.refused += 1;
-          send({ type: "context", citations: ctx.citations, traceId });
-          const messages = rag.buildMessages(message, ctx);
+          send({
+            type: "context",
+            citations: ctx.citations,
+            traceId,
+            sessionId: convo.id,
+            standalone: resolved.query,
+            rewritten: resolved.rewritten,
+            reason: resolved.reason,
+            suppressed,
+          });
+          const messages = rag.buildMessages(resolved.query, ctx);
+          const priorMessages = convo.turns.slice(-3).flatMap((turn) => [
+            { role: "user" as const, content: turn.question },
+            { role: "assistant" as const, content: turn.answer.slice(0, 500) },
+          ]);
+          messages.splice(1, 0, ...priorMessages);
+          answerText = "";
+          const generationStarted = performance.now();
           for await (const delta of model.stream(messages)) {
             streamed += delta.length;
+            answerText += delta;
             counters.tokens += delta.length;
             send({ type: "token", value: delta });
           }
+          const promptChars = messages.reduce((sum, item) => sum + item.content.length, 0);
+          const estTokensIn = Math.ceil(promptChars / 4);
+          const estTokensOut = Math.ceil(streamed / 4);
+          const costUsd = Number(
+            ((estTokensIn * INPUT_USD_PER_MTOK + estTokensOut * OUTPUT_USD_PER_MTOK) / 1e6).toFixed(6),
+          );
+          const generationMs = Number((performance.now() - generationStarted).toFixed(1));
+          counters.costUsd += costUsd;
+          send({
+            type: "usage",
+            retrievalMs: Number(retrievalMs.toFixed(1)),
+            generationMs,
+            promptChars,
+            answerChars: streamed,
+            estTokensIn,
+            estTokensOut,
+            costUsd,
+            metered: Boolean(config.apiKey),
+          });
+          convo.turns.push({
+            question: redactPIIString(message).slice(0, 300),
+            standalone: resolved.query,
+            answer: answerText.slice(0, 2000),
+            at: new Date().toISOString(),
+          });
+          if (convo.turns.length > MAX_TURNS) convo.turns.splice(0, convo.turns.length - MAX_TURNS);
+          convo.updatedAt = Date.now();
+          turnCommitted = true;
+          recordTrace({
+            id: traceId,
+            at: new Date().toISOString(),
+            question: redactPIIString(message).slice(0, 240),
+            standalone: resolved.query,
+            rewritten: resolved.rewritten,
+            sessionId: convo.id,
+            topSource: ctx.hits[0]?.chunk.source ?? null,
+            topScore: ctx.hits[0] ? Number(ctx.hits[0].score.toFixed(4)) : 0,
+            citations: ctx.citations.length,
+            tokens: streamed,
+            retrievalMs: Number(retrievalMs.toFixed(1)),
+            generationMs,
+            totalMs: Number((performance.now() - startedAt).toFixed(1)),
+            degraded: false,
+            costUsd,
+            feedback: null,
+          });
           send({ type: "done" });
         } catch (err) {
           // Degrade instead of failing the request: the product must stay useful
@@ -395,28 +579,50 @@ export function createApp(config: Config, opts: AppOptions = {}): App {
           if (ctx && ctx.hits.length > 0) {
             if (streamed === 0) {
               for (const chunk of extractiveAnswer(ctx.hits[0].chunk.text).match(/.{1,24}/gs) ?? []) {
+                answerText += chunk;
                 send({ type: "token", value: chunk });
               }
+              streamed += answerText.length;
             }
             send({ type: "degraded", reason: reason.slice(0, 160) });
           } else {
             send({ type: "error", message: reason });
           }
         }
-        const top = ctx && ctx.hits.length > 0 ? ctx.hits[0] : null;
-        recordTrace({
-          id: traceId,
-          at: new Date().toISOString(),
-          question: redactPIIString(message).slice(0, 240),
-          topSource: top ? top.chunk.source : null,
-          topScore: top ? Number(top.score.toFixed(4)) : 0,
-          citations: ctx ? ctx.citations.length : 0,
-          tokens: streamed,
-          retrievalMs: Number(retrievalMs.toFixed(1)),
-          totalMs: Number((performance.now() - startedAt).toFixed(1)),
-          degraded,
-          feedback: null,
-        });
+        if (degraded) {
+          const top = ctx && ctx.hits.length > 0 ? ctx.hits[0] : null;
+          recordTrace({
+            id: traceId,
+            at: new Date().toISOString(),
+            question: redactPIIString(message).slice(0, 240),
+            standalone: resolved.query,
+            rewritten: resolved.rewritten,
+            sessionId: convo.id,
+            topSource: top ? top.chunk.source : null,
+            topScore: top ? Number(top.score.toFixed(4)) : 0,
+            citations: ctx ? ctx.citations.length : 0,
+            tokens: streamed,
+            retrievalMs: Number(retrievalMs.toFixed(1)),
+            generationMs: 0,
+            totalMs: Number((performance.now() - startedAt).toFixed(1)),
+            degraded: true,
+            costUsd: 0,
+            feedback: null,
+          });
+        }
+        if (!turnCommitted && (answerText.length > 0 || (ctx && ctx.citations.length > 0))) {
+          // Persist the turn even when generation degraded, so the next follow-up
+          // still has its standalone query to fuse against.
+          convo.turns.push({
+            question: redactPIIString(message).slice(0, 300),
+            standalone: resolved.query,
+            answer: answerText.slice(0, 2000),
+            at: new Date().toISOString(),
+          });
+          if (convo.turns.length > MAX_TURNS) convo.turns.splice(0, convo.turns.length - MAX_TURNS);
+          convo.updatedAt = Date.now();
+          turnCommitted = true;
+        }
         res.write("data: [DONE]\n\n");
         res.end();
         return;

@@ -8,7 +8,7 @@ eval gate that show whether it is actually good.**
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Node](https://img.shields.io/badge/node-%3E%3D22.18-3c873a.svg)](https://nodejs.org)
 [![deps](https://img.shields.io/badge/runtime%20dependencies-0-brightgreen.svg)](package.json)
-[![tests](https://img.shields.io/badge/tests-48%20passing-2ea44f.svg)](test)
+[![tests](https://img.shields.io/badge/tests-59%20passing-2ea44f.svg)](test)
 
 ![Grounded support copilot](docs/screenshot.png)
 
@@ -98,6 +98,28 @@ Corpus: **11 documents · 61 chunks**. The one failing golden case is `crypto`
 (a negative that gets answered); three paraphrases are falsely refused. Both are
 tabulated with scores in [docs/FAILURES.md](docs/FAILURES.md) instead of tuned away.
 
+### Multi-turn follow-ups (deterministic rewrite + eval)
+
+Real support chats are follow-up fragments — *"and monthly?"*, *"does it include
+SSO?"* — that carry no subject of their own. Retrieved as-is they return noise.
+`src/dialog.ts` detects the follow-up shape (cue word, anaphora, or short
+fragment), fuses it with the previous *standalone* question, and retrieves on
+both; no second model call, no extra latency, unit-testable. A post-retrieval
+check refuses a rewrite when the new constraint never appears in the evidence.
+`npm run bench` scores the rewrite against naive retrieval on a fixed suite:
+
+| metric | naive | fused |
+| --- | ---: | ---: |
+| hit@1 | 58% | **100%** |
+| hit@5 | 75% | **100%** |
+| negative refusals | 0/2 | **2/2** |
+| rewrites applied | — | 14/14 |
+| p50 | — | 2.7 ms |
+
+Two off-topic follow-ups (*"what about a mobile app?"*, *"crypto?"*) that naive
+retrieval happily answers are correctly refused once the new turn is required to
+appear in the evidence.
+
 ### HNSW when the corpus is not 61 chunks (`npm run bench:scale`)
 
 | vectors | build | recall@10 | distances/query | p50 HNSW | p50 exact |
@@ -121,8 +143,12 @@ that was fixed to get there. The shipped demo keeps the exact store.
 | ![Evaluation dashboard](docs/evaluations.png) | ![Query traces](docs/traces.png) |
 
 The Evaluations screen renders the ablation, the chunking ablation, the golden
-set, and the input-guardrail panel. Traces show the last 200 questions with
-chosen source, first-stage vs final score, latency, tokens, and operator votes.
+set, the multi-turn follow-up suite, and the input-guardrail panel. Traces show
+the last 200 questions with chosen source, first-stage vs final score, latency,
+tokens, and operator votes.
+
+`npm run report` renders the same numbers as a single self-contained page —
+[docs/report.html](docs/report.html) — for sharing without booting the server.
 
 ![Source management](docs/sources.png)
 
@@ -178,9 +204,10 @@ Try: *Do Enterprise plans include SSO, and what uptime SLA do they get?*
 ## Benchmark and tests
 
 ```bash
-npm test           # 48 tests: chunking, TF-IDF, HNSW, rerank, guard, retrieval, eval, HTTP/SSE
+npm test           # 59 tests: chunking, TF-IDF, HNSW, rerank, guard, dialog, retrieval, eval, HTTP/SSE
 npm run typecheck  # tsc --noEmit
-npm run bench      # ablation + chunking + golden set + guardrails
+npm run bench      # ablation + chunking + golden set + follow-ups + guardrails
+npm run report     # self-contained docs/report.html (shareable eval page)
 npm run sweep      # rerank alpha sweep, dev vs held-out
 npm run bench:scale# HNSW vs exact scan at 500 / 2k / 8k vectors
 npm run eval       # regression gate against eval-baseline.json
@@ -199,22 +226,33 @@ CI runs typecheck, tests, the eval gate, and both benchmarks on Node 22 and 24.
 | `POST` | `/api/eval` | — | Re-runs the golden set and ablation |
 | `POST` | `/api/ingest` | `{ source, text }` | `{ added, docs, chunks, poisoned }` |
 | `DELETE` | `/api/documents?source=…` | — | Removes every chunk for that source |
-| `POST` | `/api/chat` | `{ message }` | SSE: `context` → `token*` → (`degraded`?) → `final` |
+| `POST` | `/api/chat` | `{ message, sessionId? }` | SSE: `context` → `token*` → `usage` → (`degraded`?) → `final` |
+| `GET` | `/api/conversations/:id` | — | Stored turns for a session (TTL 1h, max 8 turns) |
 | `GET` | `/api/traces` | — | Last 200 answer traces (PII-redacted) |
 | `POST` | `/api/feedback` | `{ id, verdict }` | Updates the trace, returns counters |
-| `GET` | `/api/metrics` | — | Prometheus text format |
+| `POST` | `/api/reset` | — | Clears traces, counters, and conversations |
+| `GET` | `/api/metrics` | — | Prometheus text format (incl. `grounded_rewrites_total`, `grounded_estimated_cost_usd_total`) |
 
 `context` arrives before tokens so the UI renders citations while the answer
 streams:
 
 ```text
 event: context
-data: {"citations":[{"ref":1,"source":"sso.md","score":0.743,...}],"traceId":"t1"}
+data: {"citations":[{"ref":1,"source":"refunds.md","score":0.79,...}],"traceId":"t1","sessionId":"c1","standalone":"How long do annual subscribers have to request a refund?","rewritten":false,"reason":"first turn","suppressed":null}
 event: token
-data: {"value":"Availability: SAML 2.0 SSO is available..."}
+data: {"value":"Annual subscribers can request a refund within 30 days..."}
+event: usage
+data: {"retrievalMs":1.7,"generationMs":12.4,"promptChars":812,"answerChars":96,"estTokensIn":203,"estTokensOut":24,"costUsd":0.000044,"metered":false}
 event: final
 data: {"citations":[...],"ms":4}
 ```
+
+Send the returned `sessionId` on the next turn and a bare follow-up
+(*"and monthly?"*) is rewritten against the previous standalone question — see
+`standalone`, `rewritten`, and `reason` in the `context` event. Costs are
+estimated from character counts at `PRICE_INPUT_PER_MTOK` (default 0.15) and
+`PRICE_OUTPUT_PER_MTOK` (default 0.6); `metered` is true only when a real key is
+configured.
 
 If the model call fails mid-stream the server emits `event: degraded` and finishes
 extractively from the top chunk.
@@ -236,7 +274,11 @@ Negatives have `source: null` and expect a refusal:
 refuse = (hit.firstStageScore ?? hit.score) < 0.5 || hit.evidence < 0.25
 ```
 
-Metrics: hit@k, MRR, citation@1, answer coverage, refusal accuracy, p50/p95.
+Metrics: hit@k, MRR, citation@1, answer coverage, refusal accuracy, p50/p95. The
+same `passesEvidenceGate` predicate backs both the offline suite and the live
+`composeContext`, so the refusal you measure is the refusal that ships. A third
+suite, `runFollowUpSuite`, scores the dialogue rewriter (naive vs fused) on 14
+follow-ups including two must-refuse negatives.
 
 ## Design decisions
 
@@ -256,6 +298,9 @@ Metrics: hit@k, MRR, citation@1, answer coverage, refusal accuracy, p50/p95.
 - `crypto` false-accept and three false refusals remain; see
   [docs/FAILURES.md](docs/FAILURES.md) for the numbers and the rejected fixes.
 - Hash embedder is not semantic; use `EMBEDDER=openai` for real cosine.
+- Dialogue rewriting is heuristic, not a model call: a true topic change that
+  reuses known words can still be fused (see [docs/FAILURES.md §7](docs/FAILURES.md)).
+  Cost figures are character-count estimates, not billed usage.
 - Single-process JSON persistence; no auth, rate limiting, or tenancy.
 
 ## Project structure
@@ -272,6 +317,7 @@ src/
   rerank.ts      cross-encoder proxy over a candidate pool
   hnsw.ts        HNSW graph (M, efConstruction, efSearch)
   guard.ts       injection scan + PII redaction
+  dialog.ts      multi-turn follow-up detection + query fusion
   rag.ts         ingest / retrieve / prompt building
   evaluation.ts  golden set, paraphrase suite, ablation, metrics
   llm.ts         streaming client + multi-clause extractive composer
@@ -281,10 +327,11 @@ scripts/
   bench.ts       ablation + chunking + golden set + guardrails
   sweep.ts       rerank alpha, dev vs held-out
   bench-scale.ts HNSW vs exact at 500 / 2k / 8k
+  report.ts      generates the shareable docs/report.html
   eval-gate.ts   CI regression gate
 knowledge/       11 seed documents
 docs/            DESIGN.md, FAILURES.md, screenshots, architecture
-test/            48 tests
+test/            59 tests
 ```
 
 ## Deploy

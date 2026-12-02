@@ -86,6 +86,25 @@ export const INDEX_HTML = `<!doctype html>
   .srchip{display:flex;align-items:center;gap:7px;font-size:11px;color:#b8c5e0;background:#0b1220;border:1px solid var(--line2);border-radius:8px;padding:4px 9px}
   .srchip i{font-style:normal;width:15px;height:15px;border-radius:4px;background:rgba(127,157,255,.18);border:1px solid rgba(127,157,255,.35);color:#b9c9ff;font-size:9.5px;font-weight:700;display:grid;place-items:center}
   .srchip span.s{color:var(--muted2)}
+  .srchip,.cite-chip{cursor:pointer}
+
+  .btn.ghost{background:#0b1220;border:1px solid var(--line2);color:#c6d2ea;box-shadow:none}
+  .btn.ghost:hover{border-color:#3b4f7a;color:#e7eefc}
+  .session{font-size:10.5px;color:var(--muted2);border:1px solid var(--line2);border-radius:999px;padding:3px 9px;font-variant-numeric:tabular-nums}
+  .thread{display:flex;flex-direction:column;gap:16px;margin-bottom:14px}
+  .welcome{border:1px dashed var(--line2);border-radius:14px;padding:20px 20px;background:linear-gradient(180deg,rgba(127,157,255,.05),transparent)}
+  .welcome .wt{font-size:14px;font-weight:650;margin-bottom:4px}
+  .welcome .ws{font-size:11.5px;color:var(--muted);max-width:620px;line-height:1.55}
+  .turn .qline{display:flex;align-items:flex-start;gap:9px;margin-bottom:8px}
+  .turn .who{width:24px;height:24px;border-radius:50%;background:#1b2740;display:grid;place-items:center;font-size:10px;font-weight:700;color:#c3d1ee;flex:none;margin-top:2px}
+  .turn .qtext{display:inline-block;font-size:12.5px;font-weight:600;color:#e7eefc;background:#101a2c;border:1px solid var(--line2);border-radius:10px;padding:6px 10px}
+  .rewrote{margin-top:5px;font-size:10.5px;color:var(--muted2);line-height:1.45}
+  .rewrote b{color:#a9c6ff;font-weight:600}
+  .rewrote .why{border:1px solid var(--line2);border-radius:999px;padding:0 6px;margin-left:6px;color:#8fa2c4}
+  .turn .answer{margin-bottom:0}
+  .usage{margin-top:6px;font-size:10px;color:var(--muted2);font-variant-numeric:tabular-nums}
+  .ev.flash{animation:evflash 1.1s ease}
+  @keyframes evflash{0%{box-shadow:0 0 0 2px rgba(52,227,196,.7);border-color:rgba(52,227,196,.8)}100%{box-shadow:none}}
 
   .grid2{display:grid;grid-template-columns:1fr 1fr;gap:14px}
   .sec{padding:14px 16px}
@@ -165,7 +184,7 @@ export const INDEX_HTML = `<!doctype html>
 <div class="app">
 
   <aside class="nav">
-    <div class="brand"><div class="mark">G</div><b>Grounded</b><span class="ver">v0.2</span></div>
+    <div class="brand"><div class="mark">G</div><b>Grounded</b><span class="ver">v0.3</span></div>
 
     <div class="ws">
       <div class="avatar">AC</div>
@@ -226,32 +245,30 @@ export const INDEX_HTML = `<!doctype html>
         <div class="head">
           <div>
             <h2>Support copilot</h2>
-            <div class="sub">Answers grounded in Acme Cloud docs \u2014 every claim carries a citation you can audit.</div>
+            <div class="sub">Answers grounded in Acme Cloud docs \u2014 every claim carries a citation, every follow-up is rewritten and auditable.</div>
           </div>
           <div class="spacer"></div>
+          <span class="session" id="sessionTag">new conversation</span>
+          <button class="btn ghost" id="newChat" type="button">New chat</button>
         </div>
 
-        <div class="card qcard">
-          <div class="who">HL</div>
-          <input id="q" placeholder="Ask a question about pricing, refunds, security\u2026" />
-          <button class="btn" id="ask">Ask</button>
+        <div class="thread" id="thread">
+          <div class="welcome" id="welcome">
+            <div class="wt">Ask a follow-up, not just a question.</div>
+            <div class="ws">Try \u201cWhat uptime SLA does Enterprise include?\u201d then \u201cWhat about Team?\u201d \u2014 the second turn is fused into a standalone query you can inspect, and every citation is one click from its evidence.</div>
+          </div>
         </div>
+
         <div class="chips" id="samples">
           <div class="chip">How long do annual subscribers have to request a refund?</div>
           <div class="chip">What uptime SLA does Enterprise include?</div>
           <div class="chip">Which support channel do Enterprise customers get?</div>
         </div>
 
-        <div class="card answer">
-          <div class="alabel"><span>Grounded answer</span><span class="ameta" id="ameta">waiting for a question</span></div>
-          <div class="atext" id="atext"><span style="color:#63718c">Ask the copilot a question \u2014 it streams an answer and cites the exact source chunks it used.</span></div>
-          <div class="fbrow" id="fbRow" style="display:none">
-            <span>Was this answer right?</span>
-            <button class="fb" data-verdict="up" type="button">Yes</button>
-            <button class="fb" data-verdict="down" type="button">No</button>
-            <span class="fbn" id="fbNote"></span>
-          </div>
-          <div class="cite-row" id="citeRow"></div>
+        <div class="card qcard">
+          <div class="who">HL</div>
+          <input id="q" placeholder="Ask a question \u2014 or continue the thread with a follow-up\u2026" />
+          <button class="btn" id="ask">Ask</button>
         </div>
 
         <div class="grid2">
@@ -299,6 +316,14 @@ export const INDEX_HTML = `<!doctype html>
         <div class="card sec" style="margin-bottom:14px">
           <h3>Input guardrails</h3>
           <div class="hint" id="guardHint">\u2014</div>
+        </div>
+        <div class="card sec" style="margin-bottom:14px">
+          <h3>Multi-turn follow-ups</h3>
+          <div class="hint" id="fuHint">A follow-up fragment (&ldquo;and monthly?&rdquo;) retrieved on its own vs fused with the previous question.</div>
+          <table>
+            <thead><tr><th>Case</th><th>Follow-up</th><th class="num">naive rank</th><th class="num">fused rank</th><th>rewrite</th></tr></thead>
+            <tbody id="fuBody"></tbody>
+          </table>
         </div>
         <div class="card sec" style="margin-bottom:14px">
           <h3>Benchmark results</h3>
@@ -409,7 +434,7 @@ function renderEvidence(cites){
   var html = '';
   for (var i = 0; i < cites.length; i++){
     var c = cites[i];
-    html += '<div class="ev">' +
+    html += '<div class="ev" data-ev="' + (i + 1) + '">' +
       '<div class="top"><span class="rank">' + (i + 1) + '</span><span class="src">' + esc(c.source) + '</span><span class="score">' + c.score.toFixed(3) + '</span></div>' +
       '<p>' + esc(c.snippet) + '</p>' +
       '<div class="meters">' +
@@ -421,7 +446,7 @@ function renderEvidence(cites){
   $('evList').innerHTML = html;
 }
 
-function renderAnswer(text, streaming){
+function renderAnswerInto(el, text, streaming){
   var out = '';
   var i = 0;
   while (i < text.length){
@@ -430,7 +455,7 @@ function renderAnswer(text, streaming){
       var j = i + 1, num = '';
       while (j < text.length && text.charAt(j) >= '0' && text.charAt(j) <= '9'){ num += text.charAt(j); j++; }
       if (num && text.charAt(j) === ']'){
-        out += '<span class="cite-chip">' + num + '</span>';
+        out += '<span class="cite-chip" data-ref="' + num + '">' + num + '</span>';
         i = j + 1;
         continue;
       }
@@ -439,15 +464,15 @@ function renderAnswer(text, streaming){
     i++;
   }
   if (streaming) out += '<span class="caret"></span>';
-  $('atext').innerHTML = out;
+  el.innerHTML = out;
 }
 
-function renderCiteRow(cites){
+function renderCiteRowInto(el, cites){
   var html = '';
   for (var i = 0; i < cites.length; i++){
-    html += '<div class="srchip"><i>' + cites[i].ref + '</i>' + esc(cites[i].source) + '<span class="s">hybrid ' + cites[i].score.toFixed(2) + '</span></div>';
+    html += '<div class="srchip" data-ref="' + cites[i].ref + '"><i>' + cites[i].ref + '</i>' + esc(cites[i].source) + '<span class="s">hybrid ' + cites[i].score.toFixed(2) + '</span></div>';
   }
-  $('citeRow').innerHTML = html;
+  el.innerHTML = html;
 }
 
 function renderTraces(){
@@ -527,6 +552,25 @@ function renderOverview(o){
   }
   $('chunkBody').innerHTML = chunkRows || '<tr><td colspan="6" style="color:#63718c">benchmark not loaded</td></tr>';
 
+  var fu = o.followUps || null;
+  if (fu && fu.rows){
+    var fuRows = '';
+    for (var f = 0; f < fu.rows.length; f++){
+      var q = fu.rows[f];
+      var negCase = q.source === null;
+      var nRank = q.naiveRank === null ? (negCase ? (q.naiveRefused ? 'refused' : 'wrong') : '\u2014') : q.naiveRank;
+      var fRank = q.fusedRank === null ? (negCase ? (q.fusedRefused ? 'refused' : 'wrong') : '\u2014') : q.fusedRank;
+      fuRows += '<tr><td>' + esc(q.id) + '</td><td>' + esc(q.followUp) + '</td>' +
+        '<td class="num">' + nRank + '</td><td class="num">' + fRank + '</td>' +
+        '<td>' + (q.rewritten ? '<span style="color:#2ee6c0;background:rgba(46,230,192,.08);padding:1px 7px;border-radius:6px;white-space:nowrap">' + esc(q.rewriteReason) + '</span>' : '<span style="color:#63718c">as-is</span>') + '</td></tr>';
+    }
+    $('fuBody').innerHTML = fuRows;
+    $('fuHint').innerHTML = fu.positives + ' positive + ' + fu.negatives + ' negative follow-ups \u00b7 ' +
+      '<b>hit@1 ' + pct(fu.naiveHitAt1) + ' \u2192 ' + pct(fu.fusedHitAt1) + '</b> \u00b7 ' +
+      'hit@5 ' + pct(fu.naiveHitAtK) + ' \u2192 ' + pct(fu.fusedHitAtK) + ' \u00b7 ' +
+      'negative refusals ' + fu.fusedNegativesRefused + '/' + fu.negatives + ' \u00b7 p50 ' + fu.p50Ms.toFixed(1) + ' ms';
+  }
+
   var guard = o.guard || {};
   $('guardHint').textContent =
     (guard.poisonedChunks || 0) + ' chunk(s) quarantined at ingest \u00b7 ' + (guard.policy || '') + ' \u00b7 ' + (guard.pii || '');
@@ -547,26 +591,72 @@ async function loadTraces(){
   } catch (err) {}
 }
 
+var WELCOME = '<div class="welcome" id="welcome"><div class="wt">Ask a follow-up, not just a question.</div>' +
+  '<div class="ws">Try \u201cWhat uptime SLA does Enterprise include?\u201d then \u201cWhat about Team?\u201d \u2014 the second turn is fused into a standalone query you can inspect, and every citation is one click from its evidence.</div></div>';
+
+function newChat(){
+  state.sessionId = null;
+  state.traceId = null;
+  $('thread').innerHTML = WELCOME;
+  $('sessionTag').textContent = 'new conversation';
+  renderEvidence([]);
+  $('q').value = '';
+  $('q').focus();
+}
+
+function addTurn(question){
+  var welcome = $('welcome');
+  if (welcome) welcome.parentNode.removeChild(welcome);
+  var turn = document.createElement('div');
+  turn.className = 'turn';
+  turn.innerHTML =
+    '<div class="qline"><span class="who">HL</span><div><div class="qtext"></div><div class="rewrote" style="display:none"></div></div></div>' +
+    '<div class="card answer">' +
+      '<div class="alabel"><span>Grounded answer</span><span class="ameta">retrieving\u2026</span></div>' +
+      '<div class="atext"><span style="color:#63718c">Searching the index\u2026</span></div>' +
+      '<div class="usage"></div>' +
+      '<div class="fbrow" style="display:none"><span>Was this answer right?</span>' +
+        '<button class="fb" data-verdict="up" type="button">Yes</button>' +
+        '<button class="fb" data-verdict="down" type="button">No</button>' +
+        '<span class="fbn"></span></div>' +
+      '<div class="cite-row"></div>' +
+    '</div>';
+  turn.querySelector('.qtext').textContent = question;
+  $('thread').appendChild(turn);
+  return turn;
+}
+
+function spotlight(ref){
+  var card = document.querySelector('.ev[data-ev="' + ref + '"]');
+  if (!card) return;
+  card.scrollIntoView({ block: 'center', behavior: 'smooth' });
+  card.classList.remove('flash');
+  void card.offsetWidth;
+  card.classList.add('flash');
+}
+
 async function ask(message){
   if (!message) return;
   $('ask').disabled = true;
-  $('fbRow').style.display = 'none';
-  $('fbNote').textContent = '';
-  var fbBtns = document.querySelectorAll('#fbRow .fb');
-  for (var b = 0; b < fbBtns.length; b++) fbBtns[b].className = 'fb';
-  state.traceId = null;
-  $('ameta').textContent = 'retrieving\u2026';
-  $('atext').innerHTML = '<span style="color:#63718c">Searching the index\u2026</span>';
-  $('citeRow').innerHTML = '';
+  var turn = addTurn(message);
+  var answerEl = turn.querySelector('.atext');
+  var metaEl = turn.querySelector('.ameta');
+  var citeRow = turn.querySelector('.cite-row');
+  var fbRow = turn.querySelector('.fbrow');
+  var fbNote = turn.querySelector('.fbn');
+  var usageEl = turn.querySelector('.usage');
+  var rewroteEl = turn.querySelector('.rewrote');
+  turn.scrollIntoView({ block: 'end' });
   var started = performance.now();
+  var answer = '';
+  var cites = null;
+  var degraded = false;
+  var traceId = null;
   try {
-    var res = await fetch('/api/chat', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ message: message }) });
+    var res = await fetch('/api/chat', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ message: message, sessionId: state.sessionId }) });
     var reader = res.body.getReader();
     var dec = new TextDecoder();
     var buf = '';
-    var answer = '';
-    var cites = null;
-    var degraded = false;
     for (;;){
       var step = await reader.read();
       if (step.done) break;
@@ -581,55 +671,80 @@ async function ask(message){
           if (line.indexOf('data:') !== 0) continue;
           var data = line.slice(5).trim();
           if (data === '[DONE]') continue;
-          try {
-            var obj = JSON.parse(data);
-            if (obj.type === 'context'){
-              cites = obj.citations;
-              state.traceId = obj.traceId || null;
-              renderEvidence(cites);
-              renderCiteRow(cites);
-              $('ameta').textContent = cites.length + ' sources \u00b7 retrieving';
-            } else if (obj.type === 'token'){
-              answer += obj.value;
-              renderAnswer(answer, true);
-            } else if (obj.type === 'degraded'){
-              degraded = true;
+          var obj = null;
+          try { obj = JSON.parse(data); } catch (err) { continue; }
+          if (obj.type === 'context'){
+            cites = obj.citations;
+            traceId = obj.traceId || null;
+            if (obj.sessionId) state.sessionId = obj.sessionId;
+            if (obj.rewritten){
+              rewroteEl.style.display = '';
+              rewroteEl.innerHTML = 'interpreted as <b>' + esc(obj.standalone) + '</b><span class="why">' + esc(obj.reason) + '</span>' +
+                (obj.suppressed ? '<span class="why">' + esc(obj.suppressed) + '</span>' : '');
             }
-          } catch (err) {}
+            renderEvidence(cites);
+            renderCiteRowInto(citeRow, cites);
+            metaEl.textContent = cites.length + ' sources \u00b7 retrieving';
+          } else if (obj.type === 'token'){
+            answer += obj.value;
+            renderAnswerInto(answerEl, answer, true);
+          } else if (obj.type === 'usage'){
+            usageEl.textContent = 'retrieval ' + obj.retrievalMs + ' ms \u00b7 generation ' + obj.generationMs + ' ms \u00b7 ' +
+              obj.estTokensIn + '/' + obj.estTokensOut + ' tok \u00b7 est. $' + obj.costUsd +
+              (obj.metered ? '' : ' (offline, not billed)');
+          } else if (obj.type === 'degraded'){
+            degraded = true;
+          }
         }
         idx = buf.indexOf('\\n\\n');
       }
     }
-    renderAnswer(answer || 'I could not find that in the indexed documents.', false);
+    renderAnswerInto(answerEl, answer || 'I could not find that in the indexed documents.', false);
     var ms = performance.now() - started;
-    $('ameta').textContent = (cites ? cites.length : 0) + ' sources \u00b7 ' + Math.round(ms) + ' ms \u00b7 ' + (degraded ? 'grounded \u00b7 extractive' : 'grounded');
-    if (state.traceId){
-      $('fbRow').style.display = 'flex';
-      $('fbNote').textContent = 'logged to trace ' + state.traceId;
+    metaEl.textContent = (cites ? cites.length : 0) + ' sources \u00b7 ' + Math.round(ms) + ' ms \u00b7 ' + (degraded ? 'grounded \u00b7 extractive' : 'grounded');
+    if (traceId){
+      turn.dataset.trace = traceId;
+      fbRow.style.display = 'flex';
+      fbNote.textContent = 'logged to trace ' + traceId;
+      state.traceId = traceId;
     }
+    var sessionTurns = $('thread').querySelectorAll('.turn').length;
+    $('sessionTag').textContent = (state.sessionId || 'session') + ' \u00b7 ' + sessionTurns + (sessionTurns === 1 ? ' turn' : ' turns');
     await loadTraces();
   } catch (err){
-    $('atext').textContent = 'Request failed: ' + err.message;
+    answerEl.textContent = 'Request failed: ' + err.message;
   }
   $('ask').disabled = false;
+  $('q').value = '';
+  $('q').focus();
 }
 
 $('ask').addEventListener('click', function(){ ask($('q').value.trim()); });
+$('newChat').addEventListener('click', function(){ newChat(); });
 
-var fbRow = $('fbRow');
-fbRow.addEventListener('click', async function(e){
-  var btn = e.target && e.target.closest ? e.target.closest('.fb') : null;
-  if (!btn || !state.traceId) return;
+$('thread').addEventListener('click', async function(e){
+  var target = e.target;
+  var chip = target.closest ? target.closest('.cite-chip,.srchip') : null;
+  if (chip){
+    spotlight(chip.getAttribute('data-ref'));
+    return;
+  }
+  var btn = target.closest ? target.closest('.fb') : null;
+  if (!btn) return;
+  var turn = btn.closest('.turn');
+  var traceId = turn && turn.dataset.trace;
+  if (!traceId) return;
   var verdict = btn.getAttribute('data-verdict');
   btn.className = 'fb on';
   try {
-    await fetch('/api/feedback', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ id: state.traceId, verdict: verdict }) });
-    $('fbNote').textContent = verdict === 'up' ? 'thanks \u2014 marked useful' : 'thanks \u2014 flagged for review';
+    await fetch('/api/feedback', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ id: traceId, verdict: verdict }) });
+    turn.querySelector('.fbn').textContent = verdict === 'up' ? 'thanks \u2014 marked useful' : 'thanks \u2014 flagged for review';
     await loadTraces();
   } catch (err) {
-    $('fbNote').textContent = 'could not record feedback';
+    turn.querySelector('.fbn').textContent = 'could not record feedback';
   }
 });
+
 $('q').addEventListener('keydown', function(e){ if (e.key === 'Enter'){ e.preventDefault(); ask($('q').value.trim()); } });
 
 var samples = document.querySelectorAll('#samples .chip');
@@ -706,11 +821,12 @@ $('srcList').addEventListener('click', async function(e){
 });
 
 loadOverview().then(function(){
-  var demo = 'What uptime SLA does Enterprise include?';
+  var demo = 'How long do annual subscribers have to request a refund?';
   $('q').value = demo;
   ask(demo);
 });
 loadTraces();
+
 </script>
 </body>
 </html>`;

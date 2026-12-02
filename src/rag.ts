@@ -1,7 +1,7 @@
 import { planChunks, type ChunkStrategy } from "./chunking.ts";
 import { scanDocument } from "./guard.ts";
 import { rerankHits } from "./rerank.ts";
-import { stableId } from "./text.ts";
+import { stableId, tokenize } from "./text.ts";
 import { TfidfIndex } from "./tfidf.ts";
 import { DEFAULT_WEIGHTS, hybridRank, querySignals, type HitGate, type RankWeights } from "./retrieval.ts";
 import { VectorStore } from "./store.ts";
@@ -24,6 +24,24 @@ export const SYSTEM_PROMPT =
   "- Cite sources inline using [n] matching the context block numbers.\n" +
   "- If the answer is not contained in the context, say you do not know.\n" +
   "- Be concise and never invent facts.";
+
+/**
+ * The abstention rule, shared by the HTTP path and the eval harness so the
+ * product cannot claim a refusal rate it does not implement.
+ *
+ * Use the *first-stage* score: reranking multiplies final scores by its blend
+ * weight, which would make every answer look weak. `evidence` is the
+ * IDF-weighted share of the question's concept groups the chunk covers; a chunk
+ * that contains "support" but not the asked-about thing scores low on purpose.
+ */
+export function passesEvidenceGate(hit: {
+  score: number;
+  evidence: number;
+  firstStageScore?: number;
+}): boolean {
+  const calibrated = hit.firstStageScore ?? hit.score;
+  return calibrated >= 0.5 && hit.evidence >= 0.25;
+}
 
 export interface RagOptions {
   embedder: Embedder;
@@ -64,6 +82,8 @@ export class Rag {
   private seq = 0;
   private sparse: TfidfIndex | null = null;
   private sparseFittedFor = -1;
+  private vocab: Set<string> | null = null;
+  private vocabFittedFor = -1;
 
   constructor(opts: RagOptions) {
     this.embedder = opts.embedder;
@@ -120,6 +140,25 @@ export class Rag {
   refresh(): void {
     this.sparse = null;
     this.sparseFittedFor = -1;
+    this.vocab = null;
+    this.vocabFittedFor = -1;
+  }
+
+  /**
+   * Every content token the index has ever seen. The dialogue layer uses it to
+   * tell "what about Singapore?" (known entity, safe to fuse) from "what about a
+   * mobile app?" (nothing in the corpus, so do not inherit the previous answer).
+   */
+  vocabulary(): ReadonlySet<string> {
+    if (!this.vocab || this.vocabFittedFor !== this.store.size) {
+      const set = new Set<string>();
+      for (const chunk of this.store.chunks) {
+        for (const term of tokenize(chunk.text)) set.add(term);
+      }
+      this.vocab = set;
+      this.vocabFittedFor = this.store.size;
+    }
+    return this.vocab;
   }
 
   async retrieve(
@@ -157,7 +196,12 @@ export class Rag {
   }
 
   async composeContext(query: string): Promise<RetrievedContext> {
-    const hits = await this.retrieve(query);
+    // Retrieval returns a ranked list; the evidence gate decides whether any of
+    // it is strong enough to answer with. Below the gate the copilot refuses;
+    // above it, the weaker tail chunks still ship so the operator can audit the
+    // neighbourhood the answer was chosen from.
+    const ranked = await this.retrieve(query);
+    const hits = ranked.length > 0 && passesEvidenceGate(ranked[0]) ? ranked : [];
     const citations: Citation[] = hits.map((h, i) => ({
       ref: i + 1,
       source: h.chunk.source,

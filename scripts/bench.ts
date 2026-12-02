@@ -17,7 +17,12 @@ import { join } from "node:path";
 import { LocalHashEmbedder } from "../src/embed.ts";
 import { Rag } from "../src/rag.ts";
 import { seedDemoCorpus } from "../src/seed.ts";
-import { runAblation, runChunkingAblation, runEvaluation } from "../src/evaluation.ts";
+import {
+  runAblation,
+  runChunkingAblation,
+  runEvaluation,
+  runFollowUpSuite,
+} from "../src/evaluation.ts";
 import { loadConfig } from "../src/config.ts";
 import { redactPII, scanDocument } from "../src/guard.ts";
 
@@ -39,6 +44,7 @@ const chunks = await seedDemoCorpus(shipped, "knowledge");
 const report = await runEvaluation(shipped, 5);
 const ablation = await runAblation(shipped, 5);
 const chunking = await runChunkingAblation("knowledge", 5);
+const followUps = await runFollowUpSuite(shipped, 5);
 const stats = shipped.stats();
 
 /* ------------------------------------------------------------------ */
@@ -82,7 +88,7 @@ const guard = {
 };
 
 if (process.argv.includes("--json")) {
-  console.log(JSON.stringify({ stats, chunks, report, ablation, chunking, guard }, null, 2));
+  console.log(JSON.stringify({ stats, chunks, report, ablation, chunking, followUps, guard }, null, 2));
   process.exit(0);
 }
 
@@ -129,6 +135,22 @@ console.log(
     `${pct(report.citationPrecision)} | ${pct(report.answerCoverage)} | ${pct(report.refusalAccuracy)} | ` +
     `${ms(report.p50Ms)} | ${ms(report.p95Ms)} |`,
 );
+
+console.log("\n## Multi-turn follow-ups\n");
+console.log(
+  "A follow-up fragment retrieved on its own (`naive`) vs fused with the previous standalone question (`fused`). " +
+    "Negatives are off-topic follow-ups that must be refused.\n",
+);
+console.log("| metric | naive | fused |");
+console.log("| --- | ---: | ---: |");
+console.log(`| hit@1 | ${pct(followUps.naiveHitAt1)} | ${pct(followUps.fusedHitAt1)} |`);
+console.log(`| hit@5 | ${pct(followUps.naiveHitAtK)} | ${pct(followUps.fusedHitAtK)} |`);
+console.log(
+  `| negative refusals | ${followUps.naiveNegativesRefused}/${followUps.negatives} | ` +
+    `${followUps.fusedNegativesRefused}/${followUps.negatives} |`,
+);
+console.log(`| rewrites applied | — | ${followUps.rewrites}/${followUps.cases} |`);
+console.log(`| p50 | — | ${ms(followUps.p50Ms)} |`);
 
 console.log("\n## Guardrails\n");
 console.log(

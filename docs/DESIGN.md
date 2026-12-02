@@ -222,7 +222,39 @@ tolerance — exact for recall-style metrics, 0.01 for MRR, 0.05 for refusal
 `npm run eval:pin`. CI runs typecheck → tests → eval gate → both benchmarks on
 Node 22 and 24.
 
-## 11. What I would do next
+## 11. Multi-turn dialogue: rewrite before you retrieve
+
+Support conversations are follow-ups, not independent questions. "And monthly?",
+"does it include SSO?", "what about Team?" each lack a subject; fed to the
+retriever verbatim they score on scaffolding words and return noise. The
+chemistry here is deliberately unglamorous: instead of a second model call per
+turn, `src/dialog.ts` runs three cheap detectors —
+
+1. **cue lead** — starts with `and/also/what about/how much/is it/…`;
+2. **anaphora** — a short question (≤14 words) containing `it/they/that/this/…`;
+3. **fragment** — ≤5 words to begin with.
+
+If any fires (and the question is not a long self-contained one, and not a
+standalone yes/no that introduces its own subject), the turn is fused with the
+previous *standalone* query: `fuse(previous, followUp)` capped at 320 chars so
+the older intent cannot swamp BM25. The fused string is what gets retrieved;
+the raw message is what gets shown back as "interpreted as …".
+
+Two guards keep it honest:
+
+- **Vocabulary guard.** A follow-up made only of terms the corpus has never seen
+  ("what about a mobile app?") is a topic change, not a rewrite.
+- **Evidence guard.** After retrieval, the *new* turn's content terms must appear
+  in the top evidence. If fusion confidently retrieved the old topic but none of
+  the new words are present, the turn is refused rather than answered off-topic.
+
+Because it is deterministic, it is unit-tested directly (`test/dialog.test.ts`)
+and scored as a first-class suite: `runFollowUpSuite` reports naive vs fused
+hit@1/hit@5 and negative-refusal counts, and the eval gate can pin them. No
+latency, no token cost, no key needed — which is the whole point of shipping the
+retrieval story offline.
+
+## 12. What I would do next
 
 - Replace the hash embedder with a hosted model and re-tune `vector` weight; the
   fusion code already accepts the swap.

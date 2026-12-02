@@ -144,3 +144,30 @@ offline. The shipped weights down-weight vectors to 18% for this reason. Use
   retrieved sentences, so phrasing quality is bounded by the documents.
 - **Chunking is character-based with heading boundaries.** Tables and code
   blocks longer than `chunkSize` are split mid-row.
+
+## 7. Multi-turn rewriting: what the heuristic still gets wrong
+
+`src/dialog.ts` is a deterministic rewriter (cue word, anaphora, or ≤5-word
+fragment), not a model call. That keeps it fast, free, and unit-testable, but it
+has three honest failure modes:
+
+- **Topic change that reuses known words.** A follow-up whose new terms all
+  appear somewhere in the corpus is fused even if the user meant a fresh topic.
+  The vocabulary guard only catches follow-ups made *entirely* of unseen terms
+  (e.g. "what about a mobile app?"), so a true pivot phrased with in-corpus words
+  can still inherit the previous turn.
+- **Long questions that open with a cue word.** "How much …", "why …", and
+  "when …" match the cue regex. Questions longer than 12 words are forced
+  standalone, but a 9–12 word self-contained question that opens with a cue and
+  contains an anaphor ("How much does it cost for a team…") is still rewritten.
+- **Cost is an estimate.** The `usage` event multiplies character counts by a
+  fixed 1 token ≈ 4 chars ratio and configurable per-million prices. It is a
+  budgeting hint for the dashboard, not a match to the provider invoice; treat
+  `metered: false` (offline) as zero-cost regardless of the printed figure.
+
+Measured on the shipped suite, fusion is a clear win despite these edges:
+hit@1 58% → 100%, and 2/2 off-topic negatives refused only after the rewriter
+(naive retrieval refuses 0/2). The next step that would remove the first two
+modes is a small classifier or an LLM rewrite behind the same interface — but
+that trades the zero-latency, offline, deterministic property this demo exists
+to show.
